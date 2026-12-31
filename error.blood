@@ -1,0 +1,195 @@
+/// Zero-allocation error taxonomy (`ScaleError`), anti-DoS decoding limits (`ScaleLimits`),
+/// `ResultTag`, and Polkadot / Substrate SCALE v3 wire constants shared across `scale_codec`.
+namespace scale_codec
+
+// ---------------------------------------------------------------------------
+// Polkadot / Substrate SCALE v3 Wire Constants
+// ---------------------------------------------------------------------------
+
+/// Low 2-bit mode mask on the leading byte of a SCALE Compact integer.
+pub const COMPACT_MODE_MASK: u8 = 0x03u8
+
+/// SCALE Compact single-byte mode (`0b00`): values `0..=63` in 1 byte.
+pub const COMPACT_MODE_SINGLE: u8 = 0x00u8
+
+/// SCALE Compact two-byte mode (`0b01`): values `64..=16_383` in 2 bytes LE.
+pub const COMPACT_MODE_TWO: u8 = 0x01u8
+
+/// SCALE Compact four-byte mode (`0b10`): values `16_384..=1_073_741_823` in 4 bytes LE.
+pub const COMPACT_MODE_FOUR: u8 = 0x02u8
+
+/// SCALE Compact big-integer mode (`0b11`): `(b0 >> 2) + 4` LE value bytes (`>= 2^30`).
+pub const COMPACT_MODE_BIG: u8 = 0x03u8
+
+/// Maximum value encoded in single-byte mode (`2^6 - 1 = 63`).
+pub const COMPACT_SINGLE_MAX: u64 = 63u64
+
+/// Maximum value encoded in two-byte mode (`2^14 - 1 = 16_383`).
+pub const COMPACT_TWO_MAX: u64 = 16_383u64
+
+/// Maximum value encoded in four-byte mode (`2^30 - 1 = 1_073_741_823`).
+pub const COMPACT_FOUR_MAX: u64 = 1_073_741_823u64
+
+/// Maximum byte length of a `Compact<u32>` encoding (`1 + 4 = 5` bytes).
+pub const COMPACT_U32_MAX_BYTES: u64 = 5u64
+
+/// Maximum byte length of a `Compact<u64>` encoding (`1 + 8 = 9` bytes).
+pub const COMPACT_U64_MAX_BYTES: u64 = 9u64
+
+/// Maximum byte length of a `Compact<u128>` encoding (`1 + 16 = 17` bytes).
+pub const COMPACT_U128_MAX_BYTES: u64 = 17u64
+
+/// SCALE `Option<T>` discriminant for `None` (`0x00`).
+pub const OPTION_NONE: u8 = 0x00u8
+
+/// SCALE `Option<T>` discriminant for `Some(T)` (`0x01`).
+pub const OPTION_SOME: u8 = 0x01u8
+
+/// SCALE compact 1-byte `Option<bool>` encoding for `None` (`0x00`).
+pub const OPTION_BOOL_NONE: u8 = 0x00u8
+
+/// SCALE compact 1-byte `Option<bool>` encoding for `Some(true)` (`0x01`).
+pub const OPTION_BOOL_TRUE: u8 = 0x01u8
+
+/// SCALE compact 1-byte `Option<bool>` encoding for `Some(false)` (`0x02`).
+pub const OPTION_BOOL_FALSE: u8 = 0x02u8
+
+/// SCALE `Result<T, E>` discriminant for `Ok(T)` (`0x00`).
+pub const RESULT_OK: u8 = 0x00u8
+
+/// SCALE `Result<T, E>` discriminant for `Err(E)` (`0x01`).
+pub const RESULT_ERR: u8 = 0x01u8
+
+/// Default anti-DoS cap on a single length-prefixed byte/UTF-8 slice (`16 MiB`).
+pub const DEFAULT_MAX_BYTES_LEN: u64 = 16_777_216u64
+
+/// Default anti-DoS cap on sequence item counts (`1_048_576` items).
+pub const DEFAULT_MAX_ITEMS: u64 = 1_048_576u64
+
+/// Default anti-DoS recursion depth cap matching Substrate's `MAX_DECODE_DEPTH` (`64`).
+pub const DEFAULT_MAX_DEPTH: u32 = 64u32
+
+// ---------------------------------------------------------------------------
+// Result Discriminant Tag
+// ---------------------------------------------------------------------------
+
+/// Decoded SCALE `Result<T, E>` discriminant (`0x00` = `Ok`, `0x01` = `Err`).
+@derive(Copy, Eq, Show)
+pub enum ResultTag {
+    /// Wire byte `0x00` (`Result::Ok`).
+    Ok
+    /// Wire byte `0x01` (`Result::Err`).
+    Err
+}
+
+/// True when the discriminant is `ResultTag.Ok`.
+@inline(always)
+pub fn ResultTag.is_ok(t: ResultTag) -> bool {
+    t is .Ok
+}
+
+/// True when the discriminant is `ResultTag.Err`.
+@inline(always)
+pub fn ResultTag.is_err(t: ResultTag) -> bool {
+    t is .Err
+}
+
+/// Convert `ResultTag` to its canonical SCALE wire byte (`0x00` or `0x01`).
+@inline(always)
+pub fn ResultTag.to_u8(t: ResultTag) -> u8 {
+    match t {
+        .Ok => RESULT_OK,
+        .Err => RESULT_ERR,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Anti-DoS Decoding Limits
+// ---------------------------------------------------------------------------
+
+/// Explicit decoding resource bounds enforced by `ScaleReader` and dynamic schema decoders
+/// to guard against crafted length-prefix and recursion-depth DoS payloads.
+@derive(Copy, Eq, Show)
+pub struct ScaleLimits {
+    /// Maximum allowed byte length for a single `bytes` or `str` field.
+    pub max_bytes_len: u64,
+    /// Maximum allowed element count for a length-prefixed sequence / `Vec<T>`.
+    pub max_items: u64,
+    /// Maximum allowed nesting depth for dynamic schema validation/decoding.
+    pub max_depth: u32,
+}
+
+/// Default balanced anti-DoS limits (`16 MiB` bytes, `1M` items, depth `64`).
+@inline(always)
+pub fn ScaleLimits.default() -> ScaleLimits {
+    ScaleLimits {
+        max_bytes_len: DEFAULT_MAX_BYTES_LEN,
+        max_items: DEFAULT_MAX_ITEMS,
+        max_depth: DEFAULT_MAX_DEPTH,
+    }
+}
+
+/// Strict untrusted-network limits (`1 MiB` bytes, `65_536` items, depth `32`).
+@inline(always)
+pub fn ScaleLimits.strict() -> ScaleLimits {
+    ScaleLimits {
+        max_bytes_len: 1_048_576u64,
+        max_items: 65_536u64,
+        max_depth: 32u32,
+    }
+}
+
+/// Unbounded limits up to SCALE `u32::MAX` collection length (depth `256`).
+@inline(always)
+pub fn ScaleLimits.unlimited() -> ScaleLimits {
+    ScaleLimits {
+        max_bytes_len: 0xFFFF_FFFFu64,
+        max_items: 0xFFFF_FFFFu64,
+        max_depth: 256u32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Error Taxonomy
+// ---------------------------------------------------------------------------
+
+/// Comprehensive `@derive(Copy, Eq, Show)` error taxonomy for SCALE v3 decoding,
+/// compact integer canonicality enforcement, encoding, and dynamic schema inspection.
+@derive(Copy, Eq, Show)
+pub enum ScaleError {
+    /// Input buffer ended before the required number of bytes could be read.
+    UnexpectedEof { pub offset: u64, pub needed: u64, pub available: u64 }
+    /// Input buffer still contained unconsumed trailing bytes at `finish()` (`DecodeAll`).
+    TrailingBytes { pub offset: u64, pub remaining: u64 }
+    /// Compact integer used a non-minimal / non-canonical encoding (e.g., 2B mode for `<= 63`,
+    /// 4B mode for `<= 16_383`, big-int 4B for `<= 2^30 - 1`, or leading zero MSB in big-int).
+    NonCanonicalCompact { pub offset: u64, pub mode: u8 }
+    /// Compact integer exceeded the target unsigned integer width (`u8`/`u16`/`u32`/`u64`/`u128`).
+    CompactOverflow { pub offset: u64, pub byte_len: u8, pub target_bits: u8 }
+    /// Boolean wire byte was outside `{0x00, 0x01}`.
+    InvalidBool { pub offset: u64, pub raw: u8 }
+    /// `Option<T>` discriminant byte was outside `{0x00, 0x01}`.
+    InvalidOptionTag { pub offset: u64, pub raw: u8 }
+    /// Compact 1-byte `Option<bool>` wire byte was outside `{0x00, 0x01, 0x02}`.
+    InvalidOptionBool { pub offset: u64, pub raw: u8 }
+    /// `Result<T, E>` discriminant byte was outside `{0x00, 0x01}`.
+    InvalidResultTag { pub offset: u64, pub raw: u8 }
+    /// Enum discriminant byte did not match any known variant.
+    InvalidEnumVariant { pub offset: u64, pub raw: u8 }
+    /// UTF-8 string payload contained an ill-formed UTF-8 byte sequence.
+    InvalidUtf8 { pub offset: u64, pub len: u64 }
+    /// Length-prefixed byte/string length exceeded `ScaleLimits.max_bytes_len`.
+    LengthLimitExceeded { pub offset: u64, pub length: u64, pub limit: u64 }
+    /// Sequence element count exceeded `ScaleLimits.max_items`.
+    ItemLimitExceeded { pub offset: u64, pub count: u64, pub limit: u64 }
+    /// Nesting depth exceeded `ScaleLimits.max_depth`.
+    DepthLimitExceeded { pub offset: u64, pub depth: u32, pub limit: u32 }
+    /// Destination slice buffer did not have enough space for encoding.
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Collection or slice length exceeded SCALE's `u32::MAX` prefix limit.
+    CollectionTooLarge { pub length: u64 }
+    /// Dynamic `ScaleValue` did not match the declared `ScaleType` schema.
+    SchemaMismatch { pub expected_kind: u8, pub actual_kind: u8 }
+    /// Dynamic `ScaleType` schema definition was invalid (e.g., duplicate variant index).
+    InvalidSchema { pub detail: u32 }
+}

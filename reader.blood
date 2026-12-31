@@ -1,0 +1,411 @@
+/// Zero-allocation `@derive(Copy)` SCALE v3 binary cursor (`ScaleReader`) over `[u8]`.
+///
+/// Every primitive, compact integer, tag, fixed-length byte slice, bounded byte view, and
+/// SIMD-validated UTF-8 string view executes with zero heap allocations and atomic error
+/// semantics (failing reads leave the cursor position unchanged). Call `finish()` after
+/// decoding to enforce exact consumption (`DecodeAll::decode_all` semantics).
+namespace scale_codec
+
+/// Zero-allocation SCALE v3 sequential reader over a borrowed `[u8]` slice.
+@derive(Copy)
+pub struct ScaleReader {
+    priv data: [u8],
+    priv pos: u64,
+    priv limits: ScaleLimits,
+}
+
+/// Create a `ScaleReader` positioned at offset `0` with `ScaleLimits.default()`.
+@inline(always)
+pub fn ScaleReader.new(data: [u8]) -> ScaleReader {
+    ScaleReader { data, pos: 0u64, limits: ScaleLimits.default() }
+}
+
+/// Create a `ScaleReader` positioned at offset `0` with explicit anti-DoS `limits`.
+@inline(always)
+pub fn ScaleReader.with_limits(data: [u8], limits: ScaleLimits) -> ScaleReader {
+    ScaleReader { data, pos: 0u64, limits }
+}
+
+/// Current byte cursor offset within the input slice.
+@inline(always)
+pub fn ScaleReader.pos(r: ScaleReader) -> u64 {
+    r.pos
+}
+
+/// Total byte length of the underlying input slice.
+@inline(always)
+pub fn ScaleReader.len(r: ScaleReader) -> u64 {
+    r.data.len()
+}
+
+/// Number of unread bytes remaining.
+@inline(always)
+pub fn ScaleReader.remaining(r: ScaleReader) -> u64 {
+    if r.pos >= r.data.len() { 0u64 } else { r.data.len() - r.pos }
+}
+
+/// True iff all bytes have been consumed (`remaining() == 0`).
+@inline(always)
+pub fn ScaleReader.is_empty(r: ScaleReader) -> bool {
+    r.pos >= r.data.len()
+}
+
+/// Active anti-DoS limits configured on this reader.
+@inline(always)
+pub fn ScaleReader.limits(r: ScaleReader) -> ScaleLimits {
+    r.limits
+}
+
+/// Borrow the unread tail slice without advancing the cursor.
+@inline(always)
+pub fn ScaleReader.remaining_slice(r: ScaleReader) -> [u8] {
+    r.data[r.pos..r.data.len()]
+}
+
+/// Peek the next byte without advancing the cursor, or `.None` at EOF.
+@inline(always)
+pub fn ScaleReader.peek_u8(r: ScaleReader) -> Option<u8> {
+    if r.pos >= r.data.len() { .None } else { .Some(r.data[r.pos]) }
+}
+
+/// Ensure zero unread bytes remain (`DecodeAll::decode_all` contract).
+@inline(always)
+pub fn ScaleReader.finish(r: ScaleReader) fails { ScaleError } {
+    if r.pos < r.data.len() {
+        fail .TrailingBytes { offset: r.pos, remaining: r.data.len() - r.pos }
+    }
+}
+
+@inline(always)
+priv fn ScaleReader.ensure(r: ScaleReader, need: u64) fails { ScaleError } {
+    let rem: u64 = if r.pos <= r.data.len() { r.data.len() - r.pos } else { 0u64 }
+    if rem < need {
+        fail .UnexpectedEof { offset: r.pos, needed: need, available: rem }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Boolean, Option, Result & Enum Discriminant Reads
+// ---------------------------------------------------------------------------
+
+/// Read a strict SCALE boolean (`0x00 => false`, `0x01 => true`; rejects `>= 0x02`).
+@inline(always)
+pub fn ScaleReader.read_bool(mut r: ScaleReader) -> bool fails { ScaleError } {
+    r.ensure(1u64)?
+    let b: u8 = r.data[r.pos]
+    if b == 0u8 {
+        r.pos += 1u64
+        false
+    } else if b == 1u8 {
+        r.pos += 1u64
+        true
+    } else {
+        fail .InvalidBool { offset: r.pos, raw: b }
+    }
+}
+
+/// Read the SCALE 1-byte `Option<bool>` encoding (`0x00 => .None`, `0x01 => .Some(true)`,
+/// `0x02 => .Some(false)`; rejects `>= 0x03`), matching `parity_scale_codec::OptionBool`.
+@inline(always)
+pub fn ScaleReader.read_option_bool(mut r: ScaleReader) -> Option<bool> fails { ScaleError } {
+    r.ensure(1u64)?
+    let b: u8 = r.data[r.pos]
+    if b == OPTION_BOOL_NONE {
+        r.pos += 1u64
+        .None
+    } else if b == OPTION_BOOL_TRUE {
+        r.pos += 1u64
+        .Some(true)
+    } else if b == OPTION_BOOL_FALSE {
+        r.pos += 1u64
+        .Some(false)
+    } else {
+        fail .InvalidOptionBool { offset: r.pos, raw: b }
+    }
+}
+
+/// Read an `Option<T>` discriminant (`0x00 => false (None)`, `0x01 => true (Some)`; rejects `>= 0x02`).
+@inline(always)
+pub fn ScaleReader.read_option_tag(mut r: ScaleReader) -> bool fails { ScaleError } {
+    r.ensure(1u64)?
+    let b: u8 = r.data[r.pos]
+    if b == OPTION_NONE {
+        r.pos += 1u64
+        false
+    } else if b == OPTION_SOME {
+        r.pos += 1u64
+        true
+    } else {
+        fail .InvalidOptionTag { offset: r.pos, raw: b }
+    }
+}
+
+/// Read a `Result<T, E>` discriminant (`0x00 => .Ok`, `0x01 => .Err`; rejects `>= 0x02`).
+@inline(always)
+pub fn ScaleReader.read_result_tag(mut r: ScaleReader) -> ResultTag fails { ScaleError } {
+    r.ensure(1u64)?
+    let b: u8 = r.data[r.pos]
+    if b == RESULT_OK {
+        r.pos += 1u64
+        .Ok
+    } else if b == RESULT_ERR {
+        r.pos += 1u64
+        .Err
+    } else {
+        fail .InvalidResultTag { offset: r.pos, raw: b }
+    }
+}
+
+/// Read a 1-byte SCALE enum variant discriminant.
+@inline(always)
+pub fn ScaleReader.read_enum_tag(mut r: ScaleReader) -> u8 fails { ScaleError } {
+    r.read_u8()?
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-Width Little-Endian Primitives
+// ---------------------------------------------------------------------------
+
+/// Read an unsigned 8-bit integer (`u8`).
+@inline(always)
+pub fn ScaleReader.read_u8(mut r: ScaleReader) -> u8 fails { ScaleError } {
+    r.ensure(1u64)?
+    let v: u8 = r.data[r.pos]
+    r.pos += 1u64
+    v
+}
+
+/// Read a two's-complement signed 8-bit integer (`i8`).
+@inline(always)
+pub fn ScaleReader.read_i8(mut r: ScaleReader) -> i8 fails { ScaleError } {
+    r.read_u8()?.to_i8()
+}
+
+/// Read a little-endian `u16`.
+@inline(always)
+pub fn ScaleReader.read_u16(mut r: ScaleReader) -> u16 fails { ScaleError } {
+    r.ensure(2u64)?
+    let v: u16 = std.bytes.load_u16_le(r.data, r.pos)
+    r.pos += 2u64
+    v
+}
+
+/// Read a little-endian two's-complement `i16`.
+@inline(always)
+pub fn ScaleReader.read_i16(mut r: ScaleReader) -> i16 fails { ScaleError } {
+    r.read_u16()?.to_i16()
+}
+
+/// Read a little-endian `u32`.
+@inline(always)
+pub fn ScaleReader.read_u32(mut r: ScaleReader) -> u32 fails { ScaleError } {
+    r.ensure(4u64)?
+    let v: u32 = std.bytes.load_u32_le(r.data, r.pos)
+    r.pos += 4u64
+    v
+}
+
+/// Read a little-endian two's-complement `i32`.
+@inline(always)
+pub fn ScaleReader.read_i32(mut r: ScaleReader) -> i32 fails { ScaleError } {
+    r.read_u32()?.to_i32()
+}
+
+/// Read a little-endian `u64`.
+@inline(always)
+pub fn ScaleReader.read_u64(mut r: ScaleReader) -> u64 fails { ScaleError } {
+    r.ensure(8u64)?
+    let v: u64 = std.bytes.load_u64_le(r.data, r.pos)
+    r.pos += 8u64
+    v
+}
+
+/// Read a little-endian two's-complement `i64`.
+@inline(always)
+pub fn ScaleReader.read_i64(mut r: ScaleReader) -> i64 fails { ScaleError } {
+    r.read_u64()?.to_i64()
+}
+
+/// Read a little-endian 128-bit unsigned integer (`U128`).
+@inline(always)
+pub fn ScaleReader.read_u128(mut r: ScaleReader) -> U128 fails { ScaleError } {
+    r.ensure(16u64)?
+    let lo: u64 = std.bytes.load_u64_le(r.data, r.pos)
+    let hi: u64 = std.bytes.load_u64_le(r.data, r.pos + 8u64)
+    r.pos += 16u64
+    U128 { lo, hi }
+}
+
+/// Read a little-endian two's-complement 128-bit signed integer (`I128`).
+@inline(always)
+pub fn ScaleReader.read_i128(mut r: ScaleReader) -> I128 fails { ScaleError } {
+    let u: U128 = r.read_u128()?
+    I128 { lo: u.lo, hi: u.hi }
+}
+
+/// Read an IEEE-754 little-endian `f32`.
+@inline(always)
+pub fn ScaleReader.read_f32(mut r: ScaleReader) -> f32 fails { ScaleError } {
+    std.f32.from_bits(r.read_u32()?)
+}
+
+/// Read an IEEE-754 little-endian `f64`.
+@inline(always)
+pub fn ScaleReader.read_f64(mut r: ScaleReader) -> f64 fails { ScaleError } {
+    std.f64.from_bits(r.read_u64()?)
+}
+
+// ---------------------------------------------------------------------------
+// SCALE Compact Integer Reads
+// ---------------------------------------------------------------------------
+
+/// Read a canonical `Compact<u8>`.
+@inline(always)
+pub fn ScaleReader.read_compact_u8(mut r: ScaleReader) -> u8 fails { ScaleError } {
+    let d: CompactU8Decoded = decode_compact_u8_at(r.data, r.pos)?
+    r.pos += d.consumed
+    d.value
+}
+
+/// Read a canonical `Compact<u16>`.
+@inline(always)
+pub fn ScaleReader.read_compact_u16(mut r: ScaleReader) -> u16 fails { ScaleError } {
+    let d: CompactU16Decoded = decode_compact_u16_at(r.data, r.pos)?
+    r.pos += d.consumed
+    d.value
+}
+
+/// Read a canonical `Compact<u32>`.
+@inline(always)
+pub fn ScaleReader.read_compact_u32(mut r: ScaleReader) -> u32 fails { ScaleError } {
+    let d: CompactU32Decoded = decode_compact_u32_at(r.data, r.pos)?
+    r.pos += d.consumed
+    d.value
+}
+
+/// Read a canonical `Compact<u64>`.
+@inline(always)
+pub fn ScaleReader.read_compact_u64(mut r: ScaleReader) -> u64 fails { ScaleError } {
+    let d: CompactU64Decoded = decode_compact_u64_at(r.data, r.pos)?
+    r.pos += d.consumed
+    d.value
+}
+
+/// Read a canonical `Compact<u128>`.
+@inline(always)
+pub fn ScaleReader.read_compact_u128(mut r: ScaleReader) -> U128 fails { ScaleError } {
+    let d: CompactU128Decoded = decode_compact_u128_at(r.data, r.pos)?
+    r.pos += d.consumed
+    d.value
+}
+
+/// Read a sequence length prefix (`Compact<u32>`) and enforce `ScaleLimits.max_items`.
+@inline
+pub fn ScaleReader.read_vec_len(mut r: ScaleReader) -> u64 fails { ScaleError } {
+    let start: u64 = r.pos
+    let d: CompactU32Decoded = decode_compact_u32_at(r.data, start)?
+    let count: u64 = d.value.to_u64()
+    if count > r.limits.max_items {
+        fail .ItemLimitExceeded { offset: start, count, limit: r.limits.max_items }
+    }
+    r.pos = start + d.consumed
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Fixed Bytes, Zero-Copy Byte/UTF-8 Views & Owned Collections
+// ---------------------------------------------------------------------------
+
+/// Read an exact fixed-size byte slice (`[u8; N]` wire format, no length prefix), zero-copy.
+@inline
+pub fn ScaleReader.read_fixed_bytes(mut r: ScaleReader, n: u64) -> [u8] fails { ScaleError } {
+    r.ensure(n)?
+    let start: u64 = r.pos
+    let end: u64 = start + n
+    r.pos = end
+    r.data[start..end]
+}
+
+/// Read an exact 32-byte fixed array (`[u8; 32]`, e.g., Substrate `H256` / `AccountId32`).
+@inline
+pub fn ScaleReader.read_bytes_32(mut r: ScaleReader) -> [u8; 32] fails { ScaleError } {
+    r.ensure(32u64)?
+    let out: [u8; 32] = [0u8; 32]
+    let p: u64 = r.pos
+    std.bytes.store_u64_le_slice(mut out, 0u64, std.bytes.load_u64_le(r.data, p))
+    std.bytes.store_u64_le_slice(mut out, 8u64, std.bytes.load_u64_le(r.data, p + 8u64))
+    std.bytes.store_u64_le_slice(mut out, 16u64, std.bytes.load_u64_le(r.data, p + 16u64))
+    std.bytes.store_u64_le_slice(mut out, 24u64, std.bytes.load_u64_le(r.data, p + 24u64))
+    r.pos = p + 32u64
+    out
+}
+
+/// Skip `n` raw bytes without returning a view.
+@inline
+pub fn ScaleReader.skip(mut r: ScaleReader, n: u64) fails { ScaleError } {
+    r.ensure(n)?
+    r.pos += n
+}
+
+/// Read a SCALE length-prefixed byte slice (`Compact<u32>` len + raw bytes) zero-copy,
+/// enforcing `ScaleLimits.max_bytes_len` atomically (leaving `pos` unchanged on failure).
+@inline
+pub fn ScaleReader.read_bytes_view(mut r: ScaleReader) -> [u8] fails { ScaleError } {
+    let start: u64 = r.pos
+    let d: CompactU32Decoded = decode_compact_u32_at(r.data, start)?
+    let blen: u64 = d.value.to_u64()
+    if blen > r.limits.max_bytes_len {
+        fail .LengthLimitExceeded { offset: start, length: blen, limit: r.limits.max_bytes_len }
+    }
+    let body_start: u64 = start + d.consumed
+    let rem: u64 = r.data.len() - body_start
+    if rem < blen {
+        fail .UnexpectedEof { offset: body_start, needed: blen, available: rem }
+    }
+    let body_end: u64 = body_start + blen
+    r.pos = body_end
+    r.data[body_start..body_end]
+}
+
+/// Read a SCALE UTF-8 string (`Compact<u32>` len + UTF-8 bytes) zero-copy and validate UTF-8
+/// with SIMD (`std.bytes.is_valid_utf8`), enforcing `ScaleLimits.max_bytes_len` atomically.
+@inline
+pub fn ScaleReader.read_str_view(mut r: ScaleReader) -> [u8] fails { ScaleError } {
+    let start: u64 = r.pos
+    let d: CompactU32Decoded = decode_compact_u32_at(r.data, start)?
+    let blen: u64 = d.value.to_u64()
+    if blen > r.limits.max_bytes_len {
+        fail .LengthLimitExceeded { offset: start, length: blen, limit: r.limits.max_bytes_len }
+    }
+    let body_start: u64 = start + d.consumed
+    let rem: u64 = r.data.len() - body_start
+    if rem < blen {
+        fail .UnexpectedEof { offset: body_start, needed: blen, available: rem }
+    }
+    let body_end: u64 = body_start + blen
+    let sl: [u8] = r.data[body_start..body_end]
+    if !std.bytes.is_valid_utf8(sl) {
+        fail .InvalidUtf8 { offset: body_start, len: blen }
+    }
+    r.pos = body_end
+    sl
+}
+
+/// Read a SCALE length-prefixed byte vector (`Vec<u8>`) into a freshly allocated owned `Vec<u8>`.
+pub fn ScaleReader.read_bytes_vec(mut r: ScaleReader) -> Vec<u8> fails { ScaleError } {
+    let sl: [u8] = r.read_bytes_view()?
+    let n: u64 = sl.len()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    b.push_bytes(sl)
+    b.into_vec()
+}
+
+/// Read a SCALE UTF-8 string into an owned `str`, enforcing `ScaleLimits.max_bytes_len`
+/// and strict UTF-8 validity.
+pub fn ScaleReader.read_string(mut r: ScaleReader) -> str fails { ScaleError } {
+    let start: u64 = r.pos
+    let sl: [u8] = r.read_str_view()?
+    std.bytes.to_str(sl) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset: start, len: sl.len() },
+    }
+}

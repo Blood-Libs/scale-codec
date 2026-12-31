@@ -1,0 +1,693 @@
+/// Dynamic SCALE v3 schema representation (`ScaleType`), dynamic value AST (`ScaleValue`),
+/// zero-allocation schema validation (`validate_type`), and runtime-metadata-driven
+/// decoding and encoding (useful for Substrate `RuntimeMetadata` inspection).
+namespace scale_codec
+
+// ---------------------------------------------------------------------------
+// Dynamic Schema (`ScaleType`) & Value (`ScaleValue`) Definitions
+// ---------------------------------------------------------------------------
+
+/// Named field inside a `ScaleType.Struct` or `ScaleVariant`.
+@derive(Eq, Show)
+pub struct ScaleField {
+    pub name: str,
+    pub ty: ScaleType,
+}
+
+/// Tagged variant inside a `ScaleType.Variant` enum definition.
+/// Supports explicit Substrate `#[codec(index = N)]` wire discriminants.
+@derive(Eq, Show)
+pub struct ScaleVariant {
+    pub name: str,
+    pub index: u8,
+    pub fields: Vec<ScaleField>,
+}
+
+/// Dynamic Polkadot / Substrate SCALE v3 type descriptor.
+@derive(Eq, Show)
+pub enum ScaleType {
+    /// Zero-byte unit type `()`.
+    Unit
+    /// Strict 1-byte boolean (`0x00` / `0x01`).
+    Bool
+    /// Compact 1-byte `Option<bool>` (`0x00` / `0x01` / `0x02`).
+    OptionBool
+    /// Unsigned 8-bit integer.
+    U8
+    /// Signed 8-bit integer.
+    I8
+    /// Little-endian unsigned 16-bit integer.
+    U16
+    /// Little-endian signed 16-bit integer.
+    I16
+    /// Little-endian unsigned 32-bit integer.
+    U32
+    /// Little-endian signed 32-bit integer.
+    I32
+    /// Little-endian unsigned 64-bit integer.
+    U64
+    /// Little-endian signed 64-bit integer.
+    I64
+    /// Little-endian unsigned 128-bit integer.
+    U128
+    /// Little-endian signed 128-bit integer.
+    I128
+    /// SCALE `Compact<u32>`.
+    CompactU32
+    /// SCALE `Compact<u64>`.
+    CompactU64
+    /// SCALE `Compact<u128>`.
+    CompactU128
+    /// Length-prefixed byte sequence (`Vec<u8>`).
+    Bytes
+    /// Length-prefixed UTF-8 string (`String`).
+    Str
+    /// Fixed-length raw byte array (`[u8; N]`, no length prefix).
+    FixedBytes { pub len: u64 }
+    /// Fixed-length homogeneous array (`[T; N]`, no length prefix).
+    Array { pub len: u64, pub elem: std.Box<ScaleType> }
+    /// Length-prefixed homogeneous sequence (`Vec<T>`).
+    Sequence { pub elem: std.Box<ScaleType> }
+    /// Generic `Option<T>` (`0x00` = None, `0x01` + `T` = Some).
+    Option { pub inner: std.Box<ScaleType> }
+    /// `Result<T, E>` (`0x00` + `T` = Ok, `0x01` + `E` = Err).
+    Result { pub ok: std.Box<ScaleType>, pub err: std.Box<ScaleType> }
+    /// Positional product tuple `(T0, T1, ...)`.
+    Tuple { pub elems: Vec<ScaleType> }
+    /// Composite named-field struct.
+    Struct { pub fields: Vec<ScaleField> }
+    /// Tagged sum enum with explicit 1-byte variant indices.
+    Variant { pub variants: Vec<ScaleVariant> }
+}
+
+/// Dynamic decoded / encodable SCALE v3 value.
+@derive(Eq, Show)
+pub enum ScaleValue {
+    Unit
+    Bool(bool)
+    OptionBool(Option<bool>)
+    U8(u8)
+    I8(i8)
+    U16(u16)
+    I16(i16)
+    U32(u32)
+    I32(i32)
+    U64(u64)
+    I64(i64)
+    U128(U128)
+    I128(I128)
+    Bytes(Vec<u8>)
+    Str(str)
+    Sequence(Vec<ScaleValue>)
+    Option(Option<std.Box<ScaleValue>>)
+    ResultOk(std.Box<ScaleValue>)
+    ResultErr(std.Box<ScaleValue>)
+    Tuple(Vec<ScaleValue>)
+    Struct(Vec<ScaleValue>)
+    Variant { pub index: u8, pub fields: Vec<ScaleValue> }
+}
+
+/// Numeric kind tag for `ScaleType` error reporting.
+pub fn ScaleType.kind_tag(ty: ScaleType) -> u8 {
+    match ty {
+        .Unit => 0u8,
+        .Bool => 1u8,
+        .OptionBool => 2u8,
+        .U8 => 3u8,
+        .I8 => 4u8,
+        .U16 => 5u8,
+        .I16 => 6u8,
+        .U32 => 7u8,
+        .I32 => 8u8,
+        .U64 => 9u8,
+        .I64 => 10u8,
+        .U128 => 11u8,
+        .I128 => 12u8,
+        .CompactU32 => 13u8,
+        .CompactU64 => 14u8,
+        .CompactU128 => 15u8,
+        .Bytes => 16u8,
+        .Str => 17u8,
+        .FixedBytes { .. } => 18u8,
+        .Array { .. } => 19u8,
+        .Sequence { .. } => 20u8,
+        .Option { .. } => 21u8,
+        .Result { .. } => 22u8,
+        .Tuple { .. } => 23u8,
+        .Struct { .. } => 24u8,
+        .Variant { .. } => 25u8,
+    }
+}
+
+/// Numeric kind tag for `ScaleValue` error reporting.
+pub fn ScaleValue.kind_tag(v: ScaleValue) -> u8 {
+    match v {
+        .Unit => 0u8,
+        .Bool(_) => 1u8,
+        .OptionBool(_) => 2u8,
+        .U8(_) => 3u8,
+        .I8(_) => 4u8,
+        .U16(_) => 5u8,
+        .I16(_) => 6u8,
+        .U32(_) => 7u8,
+        .I32(_) => 8u8,
+        .U64(_) => 9u8,
+        .I64(_) => 10u8,
+        .U128(_) => 11u8,
+        .I128(_) => 12u8,
+        .Bytes(_) => 16u8,
+        .Str(_) => 17u8,
+        .Sequence(_) => 20u8,
+        .Option(_) => 21u8,
+        .ResultOk(_) => 22u8,
+        .ResultErr(_) => 22u8,
+        .Tuple(_) => 23u8,
+        .Struct(_) => 24u8,
+        .Variant { .. } => 25u8,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schema Well-Formedness Validation
+// ---------------------------------------------------------------------------
+
+/// Validate a `ScaleType` schema for recursion depth and unique enum variant indices.
+pub fn validate_schema(ty: ScaleType, max_depth: u32) fails { ScaleError } {
+    validate_schema_depth(ty, 0u32, max_depth)?
+}
+
+priv fn validate_schema_depth(ty: ScaleType, depth: u32, max_depth: u32) fails { ScaleError } {
+    if depth > max_depth {
+        fail .DepthLimitExceeded { offset: 0u64, depth, limit: max_depth }
+    }
+    let next_depth: u32 = depth + 1u32
+    match ty {
+        .Array { elem, .. } => validate_schema_depth(elem.view(), next_depth, max_depth)?,
+        .Sequence { elem } => validate_schema_depth(elem.view(), next_depth, max_depth)?,
+        .Option { inner } => validate_schema_depth(inner.view(), next_depth, max_depth)?,
+        .Result { ok, err } => {
+            validate_schema_depth(ok.view(), next_depth, max_depth)?
+            validate_schema_depth(err.view(), next_depth, max_depth)?
+        }
+        .Tuple { elems } => {
+            let i: u64 = 0u64
+            while i < elems.len() {
+                validate_schema_depth(elems[i], next_depth, max_depth)?
+                i += 1u64
+            }
+        }
+        .Struct { fields } => {
+            let i: u64 = 0u64
+            while i < fields.len() {
+                validate_schema_depth(fields[i].ty, next_depth, max_depth)?
+                i += 1u64
+            }
+        }
+        .Variant { variants } => {
+            let seen: [bool; 256] = [false; 256]
+            let i: u64 = 0u64
+            while i < variants.len() {
+                let idx: u64 = variants[i].index.to_u64()
+                if seen[idx] {
+                    fail .InvalidSchema { detail: idx.to_u32() }
+                }
+                seen[idx] = true
+                let fi: u64 = 0u64
+                while fi < variants[i].fields.len() {
+                    validate_schema_depth(variants[i].fields[fi].ty, next_depth, max_depth)?
+                    fi += 1u64
+                }
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Dynamic Wire Validation (`validate_type`)
+// ---------------------------------------------------------------------------
+
+/// Validate that `data` is a complete, canonical SCALE encoding matching `ty` (0 trailing
+/// bytes, `DecodeAll` semantics) with zero heap allocations.
+pub fn validate_type(ty: ScaleType, data: [u8], limits: ScaleLimits) fails { ScaleError } {
+    let r: ScaleReader = ScaleReader.with_limits(data, limits)
+    validate_type_reader(ty, mut r, 0u32)?
+    r.finish()?
+}
+
+/// Validate one SCALE value matching `ty` from `r` at nesting `depth`, advancing `r`
+/// without allocating heap memory.
+pub fn validate_type_reader(ty: ScaleType, mut r: ScaleReader, depth: u32) fails { ScaleError } {
+    let lim: ScaleLimits = r.limits()
+    if depth > lim.max_depth {
+        fail .DepthLimitExceeded { offset: r.pos(), depth, limit: lim.max_depth }
+    }
+    let next_depth: u32 = depth + 1u32
+    match ty {
+        .Unit => {}
+        .Bool => { let _ = r.read_bool()? }
+        .OptionBool => { let _ = r.read_option_bool()? }
+        .U8 | .I8 => { r.skip(1u64)? }
+        .U16 | .I16 => { r.skip(2u64)? }
+        .U32 | .I32 => { r.skip(4u64)? }
+        .U64 | .I64 => { r.skip(8u64)? }
+        .U128 | .I128 => { r.skip(16u64)? }
+        .CompactU32 => { let _ = r.read_compact_u32()? }
+        .CompactU64 => { let _ = r.read_compact_u64()? }
+        .CompactU128 => { let _ = r.read_compact_u128()? }
+        .Bytes => { let _ = r.read_bytes_view()? }
+        .Str => { let _ = r.read_str_view()? }
+        .FixedBytes { len } => {
+            if len > lim.max_bytes_len {
+                fail .LengthLimitExceeded { offset: r.pos(), length: len, limit: lim.max_bytes_len }
+            }
+            r.skip(len)?
+        }
+        .Array { len, elem } => {
+            if len > lim.max_items {
+                fail .ItemLimitExceeded { offset: r.pos(), count: len, limit: lim.max_items }
+            }
+            let i: u64 = 0u64
+            while i < len {
+                validate_type_reader(elem.view(), mut r, next_depth)?
+                i += 1u64
+            }
+        }
+        .Sequence { elem } => {
+            let count: u64 = r.read_vec_len()?
+            let i: u64 = 0u64
+            while i < count {
+                validate_type_reader(elem.view(), mut r, next_depth)?
+                i += 1u64
+            }
+        }
+        .Option { inner } => {
+            if r.read_option_tag()? {
+                validate_type_reader(inner.view(), mut r, next_depth)?
+            }
+        }
+        .Result { ok, err } => {
+            if r.read_result_tag()? is .Ok {
+                validate_type_reader(ok.view(), mut r, next_depth)?
+            } else {
+                validate_type_reader(err.view(), mut r, next_depth)?
+            }
+        }
+        .Tuple { elems } => {
+            let i: u64 = 0u64
+            while i < elems.len() {
+                validate_type_reader(elems[i], mut r, next_depth)?
+                i += 1u64
+            }
+        }
+        .Struct { fields } => {
+            let i: u64 = 0u64
+            while i < fields.len() {
+                validate_type_reader(fields[i].ty, mut r, next_depth)?
+                i += 1u64
+            }
+        }
+        .Variant { variants } => {
+            let tag_off: u64 = r.pos()
+            let tag: u8 = r.read_enum_tag()?
+            let found_idx: Option<u64> = find_variant_index(variants.view_of(), tag)
+            let .Some(vi) = found_idx else {
+                fail .InvalidEnumVariant { offset: tag_off, raw: tag }
+            }
+            let fi: u64 = 0u64
+            while fi < variants[vi].fields.len() {
+                validate_type_reader(variants[vi].fields[fi].ty, mut r, next_depth)?
+                fi += 1u64
+            }
+        }
+    }
+}
+
+priv fn find_variant_index(variants: [ScaleVariant], tag: u8) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < variants.len() {
+        if variants[i].index == tag {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic Decoding (`decode_value`) & Encoding (`encode_value`)
+// ---------------------------------------------------------------------------
+
+/// Decode an entire SCALE buffer matching `ty` into a `ScaleValue`, enforcing
+/// `ScaleLimits` and zero trailing bytes (`DecodeAll` semantics).
+pub fn decode_value(ty: ScaleType, data: [u8], limits: ScaleLimits) -> ScaleValue fails { ScaleError } {
+    let r: ScaleReader = ScaleReader.with_limits(data, limits)
+    let v: ScaleValue = decode_value_from(ty, mut r, 0u32)?
+    r.finish()?
+    v
+}
+
+/// Decode one `ScaleValue` matching `ty` from `r` at nesting `depth`.
+pub fn decode_value_from(ty: ScaleType, mut r: ScaleReader, depth: u32) -> ScaleValue fails { ScaleError } {
+    let lim: ScaleLimits = r.limits()
+    if depth > lim.max_depth {
+        fail .DepthLimitExceeded { offset: r.pos(), depth, limit: lim.max_depth }
+    }
+    let next_depth: u32 = depth + 1u32
+    match ty {
+        .Unit => .Unit,
+        .Bool => .Bool(r.read_bool()?),
+        .OptionBool => .OptionBool(r.read_option_bool()?),
+        .U8 => .U8(r.read_u8()?),
+        .I8 => .I8(r.read_i8()?),
+        .U16 => .U16(r.read_u16()?),
+        .I16 => .I16(r.read_i16()?),
+        .U32 => .U32(r.read_u32()?),
+        .I32 => .I32(r.read_i32()?),
+        .U64 => .U64(r.read_u64()?),
+        .I64 => .I64(r.read_i64()?),
+        .U128 => .U128(r.read_u128()?),
+        .I128 => .I128(r.read_i128()?),
+        .CompactU32 => .U32(r.read_compact_u32()?),
+        .CompactU64 => .U64(r.read_compact_u64()?),
+        .CompactU128 => .U128(r.read_compact_u128()?),
+        .Bytes => .Bytes(r.read_bytes_vec()?),
+        .Str => .Str(r.read_string()?),
+        .FixedBytes { len } => {
+            if len > lim.max_bytes_len {
+                fail .LengthLimitExceeded { offset: r.pos(), length: len, limit: lim.max_bytes_len }
+            }
+            let sl: [u8] = r.read_fixed_bytes(len)?
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+            b.push_bytes(sl)
+            .Bytes(b.into_vec())
+        }
+        .Array { len, elem } => {
+            if len > lim.max_items {
+                fail .ItemLimitExceeded { offset: r.pos(), count: len, limit: lim.max_items }
+            }
+            let cap: u64 = if len < 64u64 { len } else { 64u64 }
+            let out: Vec<ScaleValue> = Vec.with_capacity<ScaleValue>(cap)
+            let i: u64 = 0u64
+            while i < len {
+                out.push(decode_value_from(elem.view(), mut r, next_depth)?)
+                i += 1u64
+            }
+            .Sequence(move out)
+        }
+        .Sequence { elem } => {
+            let count: u64 = r.read_vec_len()?
+            let cap: u64 = if count < 64u64 { count } else { 64u64 }
+            let out: Vec<ScaleValue> = Vec.with_capacity<ScaleValue>(cap)
+            let i: u64 = 0u64
+            while i < count {
+                out.push(decode_value_from(elem.view(), mut r, next_depth)?)
+                i += 1u64
+            }
+            .Sequence(move out)
+        }
+        .Option { inner } => {
+            if r.read_option_tag()? {
+                let inner_val: ScaleValue = decode_value_from(inner.view(), mut r, next_depth)?
+                .Option(.Some(std.Box.new(move inner_val)))
+            } else {
+                .Option(.None)
+            }
+        }
+        .Result { ok, err } => {
+            if r.read_result_tag()? is .Ok {
+                let ok_val: ScaleValue = decode_value_from(ok.view(), mut r, next_depth)?
+                .ResultOk(std.Box.new(move ok_val))
+            } else {
+                let err_val: ScaleValue = decode_value_from(err.view(), mut r, next_depth)?
+                .ResultErr(std.Box.new(move err_val))
+            }
+        }
+        .Tuple { elems } => {
+            let out: Vec<ScaleValue> = Vec.with_capacity<ScaleValue>(elems.len())
+            let i: u64 = 0u64
+            while i < elems.len() {
+                out.push(decode_value_from(elems[i], mut r, next_depth)?)
+                i += 1u64
+            }
+            .Tuple(move out)
+        }
+        .Struct { fields } => {
+            let out: Vec<ScaleValue> = Vec.with_capacity<ScaleValue>(fields.len())
+            let i: u64 = 0u64
+            while i < fields.len() {
+                out.push(decode_value_from(fields[i].ty, mut r, next_depth)?)
+                i += 1u64
+            }
+            .Struct(move out)
+        }
+        .Variant { variants } => {
+            let tag_off: u64 = r.pos()
+            let tag: u8 = r.read_enum_tag()?
+            let found_idx: Option<u64> = find_variant_index(variants.view_of(), tag)
+            let .Some(vi) = found_idx else {
+                fail .InvalidEnumVariant { offset: tag_off, raw: tag }
+            }
+            let flen: u64 = variants[vi].fields.len()
+            let out: Vec<ScaleValue> = Vec.with_capacity<ScaleValue>(flen)
+            let fi: u64 = 0u64
+            while fi < flen {
+                out.push(decode_value_from(variants[vi].fields[fi].ty, mut r, next_depth)?)
+                fi += 1u64
+            }
+            .Variant { index: tag, fields: move out }
+        }
+    }
+}
+
+/// Encode a dynamic `ScaleValue` according to `ty` into an owned `Vec<u8>`.
+pub fn encode_value(ty: ScaleType, val: ScaleValue) -> Vec<u8> fails { ScaleError } {
+    let w: ScaleWriter = ScaleWriter.new()
+    encode_value_into(ty, val, mut w, 0u32)?
+    w.into_vec()
+}
+
+/// Encode a dynamic `ScaleValue` according to `ty` into `w` at nesting `depth`.
+pub fn encode_value_into(
+    ty: ScaleType,
+    val: ScaleValue,
+    mut w: ScaleWriter,
+    depth: u32,
+) fails { ScaleError } {
+    if depth > DEFAULT_MAX_DEPTH {
+        fail .DepthLimitExceeded { offset: w.len(), depth, limit: DEFAULT_MAX_DEPTH }
+    }
+    let next_depth: u32 = depth + 1u32
+    match ty {
+        .Unit => {
+            if !(val is .Unit) {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+        }
+        .Bool => {
+            let .Bool(b) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            w.write_bool(b)
+        }
+        .OptionBool => {
+            let .OptionBool(ob) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            w.write_option_bool(ob)
+        }
+        .U8 => {
+            let .U8(x) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            w.write_u8(x)
+        }
+        .I8 => {
+            let .I8(x) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            w.write_i8(x)
+        }
+        .U16 => {
+            let .U16(x) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            w.write_u16(x)
+        }
+        .I16 => {
+            let .I16(x) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            w.write_i16(x)
+        }
+        .U32 => {
+            let .U32(x) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            w.write_u32(x)
+        }
+        .I32 => {
+            let .I32(x) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            w.write_i32(x)
+        }
+        .U64 => {
+            let .U64(x) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            w.write_u64(x)
+        }
+        .I64 => {
+            let .I64(x) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            w.write_i64(x)
+        }
+        .U128 => {
+            let .U128(x) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            w.write_u128(x)
+        }
+        .I128 => {
+            let .I128(x) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            w.write_i128(x)
+        }
+        .CompactU32 => {
+            let .U32(x) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            w.write_compact_u32(x)
+        }
+        .CompactU64 => {
+            let .U64(x) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            w.write_compact_u64(x)
+        }
+        .CompactU128 => {
+            let .U128(x) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            w.write_compact_u128(x)
+        }
+        .Bytes => {
+            let .Bytes(bs) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            w.write_bytes(bs.view_of())?
+        }
+        .Str => {
+            let .Str(s) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            w.write_str(s)?
+        }
+        .FixedBytes { len } => {
+            let .Bytes(bs) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            if bs.len() != len {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            w.write_fixed_bytes(bs.view_of())
+        }
+        .Array { len, elem } => {
+            let .Sequence(items) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            if items.len() != len {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            let i: u64 = 0u64
+            while i < len {
+                encode_value_into(elem.view(), items[i], mut w, next_depth)?
+                i += 1u64
+            }
+        }
+        .Sequence { elem } => {
+            let .Sequence(items) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            w.write_vec_len(items.len())?
+            let i: u64 = 0u64
+            while i < items.len() {
+                encode_value_into(elem.view(), items[i], mut w, next_depth)?
+                i += 1u64
+            }
+        }
+        .Option { inner } => {
+            let .Option(opt) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            match opt {
+                .None => w.write_option_tag(false),
+                .Some(boxed) => {
+                    w.write_option_tag(true)
+                    encode_value_into(inner.view(), boxed.view(), mut w, next_depth)?
+                }
+            }
+        }
+        .Result { ok, err } => {
+            match val {
+                .ResultOk(boxed) => {
+                    w.write_result_tag(.Ok)
+                    encode_value_into(ok.view(), boxed.view(), mut w, next_depth)?
+                }
+                .ResultErr(boxed) => {
+                    w.write_result_tag(.Err)
+                    encode_value_into(err.view(), boxed.view(), mut w, next_depth)?
+                }
+                _ => fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() },
+            }
+        }
+        .Tuple { elems } => {
+            let .Tuple(items) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            if items.len() != elems.len() {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            let i: u64 = 0u64
+            while i < elems.len() {
+                encode_value_into(elems[i], items[i], mut w, next_depth)?
+                i += 1u64
+            }
+        }
+        .Struct { fields } => {
+            let .Struct(items) = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            if items.len() != fields.len() {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            let i: u64 = 0u64
+            while i < fields.len() {
+                encode_value_into(fields[i].ty, items[i], mut w, next_depth)?
+                i += 1u64
+            }
+        }
+        .Variant { variants } => {
+            let .Variant { index, fields } = val else {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            let found_idx: Option<u64> = find_variant_index(variants.view_of(), index)
+            let .Some(vi) = found_idx else {
+                fail .InvalidEnumVariant { offset: w.len(), raw: index }
+            }
+            if fields.len() != variants[vi].fields.len() {
+                fail .SchemaMismatch { expected_kind: ty.kind_tag(), actual_kind: val.kind_tag() }
+            }
+            w.write_enum_tag(index)
+            let fi: u64 = 0u64
+            while fi < fields.len() {
+                encode_value_into(variants[vi].fields[fi].ty, fields[fi], mut w, next_depth)?
+                fi += 1u64
+            }
+        }
+    }
+}

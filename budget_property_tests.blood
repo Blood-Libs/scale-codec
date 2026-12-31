@@ -1,0 +1,456 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across every core codec path
+/// (`encode_compact_*_into`, `decode_compact_*`, `ScaleReader`, `SliceScaleWriter`,
+/// full Substrate extrinsic round-trip on the stack, and dynamic `validate_type`),
+/// plus `std.Tape` property tests and zero-trap fuzzing (12 tests).
+namespace scale_codec
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_compact_all_modes() -> u64 fails { ScaleError } {
+    let buf: [u8; 17] = [0u8; 17]
+    let acc: u64 = 0u64
+
+    let v32s: [u32; 6] = [0u32, 63u32, 64u32, 16_383u32, 16_384u32, 0xFFFF_FFFFu32]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let n: u64 = encode_compact_u32_into(v32s[i], mut buf)?
+        let d: CompactU32Decoded = decode_compact_u32(buf[0u64..n])?
+        acc += d.value.to_u64() + d.consumed
+        i += 1u64
+    }
+
+    let v64s: [u64; 5] = [1_073_741_824u64, 1u64 << 32u64, 1u64 << 48u64, 1u64 << 56u64, std.u64.MAX]
+    let j: u64 = 0u64
+    while j < 5u64 {
+        let n: u64 = encode_compact_u64_into(v64s[j], mut buf)?
+        let d: CompactU64Decoded = decode_compact_u64(buf[0u64..n])?
+        acc += d.value + d.consumed
+        j += 1u64
+    }
+
+    let v128s: [U128; 4] = [
+        U128.from_u64(42u64),
+        U128.new(0u64, 1u64),
+        U128.new(0x1234_5678u64, 0x0000_00FF_0000_0001u64),
+        U128.max(),
+    ]
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let n: u64 = encode_compact_u128_into(v128s[k], mut buf)?
+        let d: CompactU128Decoded = decode_compact_u128(buf[0u64..n])?
+        acc += d.value.lo ^ d.value.hi ^ d.consumed
+        k += 1u64
+    }
+    acc
+}
+
+test "budget_zero_alloc_compact_encode_decode_all_modes" {
+    assert zero_alloc_compact_all_modes()? != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_reader_primitives_views_and_utf8(wire: [u8]) -> u64 fails { ScaleError } {
+    let r: ScaleReader = ScaleReader.new(wire)
+    let b: bool = r.read_bool()?
+    let ob: Option<bool> = r.read_option_bool()?
+    let rt: ResultTag = r.read_result_tag()?
+    let v64: u64 = r.read_u64()?
+    let c128: U128 = r.read_compact_u128()?
+    let h32: [u8; 32] = r.read_bytes_32()?
+    let bv: [u8] = r.read_bytes_view()?
+    let sv: [u8] = r.read_str_view()?
+    r.finish()?
+    let ob_n: u64 = match ob { .None => 0u64, .Some(true) => 1u64, .Some(false) => 2u64 }
+    (if b { 1u64 } else { 0u64 }) + ob_n + rt.to_u8().to_u64() + v64 + c128.lo + c128.hi
+        + h32[0u64].to_u64() + bv.len() + sv.len()
+}
+
+test "budget_zero_alloc_scale_reader_primitives_views_and_utf8" {
+    let gw: ScaleWriter = ScaleWriter.with_capacity(256u64)
+    gw.write_bool(true)
+    gw.write_option_bool(.Some(false))
+    gw.write_result_tag(.Ok)
+    gw.write_u64(0x1122_3344_5566_7788u64)
+    gw.write_compact_u128(U128.new(0xCAFEu64, 0xBEEFu64))
+    gw.write_bytes_32([0x42u8; 32])
+    gw.write_bytes([1u8, 2u8, 3u8, 4u8, 5u8])?
+    gw.write_str("Polkadot Asset Hub — runtime v1003000 ✓")?
+    let wire: Vec<u8> = gw.into_vec()
+    assert zero_alloc_reader_primitives_views_and_utf8(wire.view_of())? != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_substrate_extrinsic_stack_roundtrip() -> u64 fails { ScaleError } {
+    let enc: [u8; 256] = [0u8; 256]
+    let reenc: [u8; 256] = [0u8; 256]
+    let hash: [u8; 32] = [0x77u8; 32]
+    let dest: [u8; 32] = [0x88u8; 32]
+
+    let w: SliceScaleWriter = SliceScaleWriter.new()
+    w.write_compact_u32(mut enc, 25_100_000u32)?
+    w.write_bytes_32(mut enc, hash)?
+    w.write_compact_u64(mut enc, 1_735_650_000_000u64)?
+    w.write_compact_u128(mut enc, U128.new(1_000_000_000_000u64, 3u64))?
+    w.write_option_bool(mut enc, .Some(true))?
+    w.write_result_tag(mut enc, .Ok)?
+    w.write_u64(mut enc, 500_000u64)?
+    w.write_str(mut enc, "polkadot-1003000")?
+    w.write_vec_len(mut enc, 2u64)?
+    // BalancesTransfer
+    w.write_enum_tag(mut enc, 0u8)?
+    w.write_bytes_32(mut enc, dest)?
+    w.write_compact_u128(mut enc, U128.from_u64(10_000_000_000u64))?
+    w.write_bool(mut enc, true)?
+    // GovernanceVote
+    w.write_enum_tag(mut enc, 4u8)?
+    w.write_compact_u32(mut enc, 900u32)?
+    w.write_bool(mut enc, false)?
+    w.write_u8(mut enc, 3u8)?
+    w.write_compact_u128(mut enc, U128.from_u64(250_000_000_000u64))?
+
+    let len: u64 = w.written_len()
+    let r: ScaleReader = ScaleReader.new(enc[0u64..len])
+    let w2: SliceScaleWriter = SliceScaleWriter.new()
+
+    w2.write_compact_u32(mut reenc, r.read_compact_u32()?)?
+    w2.write_bytes_32(mut reenc, r.read_bytes_32()?)?
+    w2.write_compact_u64(mut reenc, r.read_compact_u64()?)?
+    w2.write_compact_u128(mut reenc, r.read_compact_u128()?)?
+    w2.write_option_bool(mut reenc, r.read_option_bool()?)?
+    let rt: ResultTag = r.read_result_tag()?
+    w2.write_result_tag(mut reenc, rt)?
+    if rt is .Ok {
+        w2.write_u64(mut reenc, r.read_u64()?)?
+    } else {
+        w2.write_u16(mut reenc, r.read_u16()?)?
+    }
+    w2.write_str_bytes(mut reenc, r.read_str_view()?)?
+    let ncalls: u64 = r.read_vec_len()?
+    w2.write_vec_len(mut reenc, ncalls)?
+    let i: u64 = 0u64
+    while i < ncalls {
+        let tag: u8 = r.read_enum_tag()?
+        w2.write_enum_tag(mut reenc, tag)?
+        if tag == 0u8 {
+            w2.write_bytes_32(mut reenc, r.read_bytes_32()?)?
+            w2.write_compact_u128(mut reenc, r.read_compact_u128()?)?
+            w2.write_bool(mut reenc, r.read_bool()?)?
+        } else {
+            w2.write_compact_u32(mut reenc, r.read_compact_u32()?)?
+            w2.write_bool(mut reenc, r.read_bool()?)?
+            w2.write_u8(mut reenc, r.read_u8()?)?
+            w2.write_compact_u128(mut reenc, r.read_compact_u128()?)?
+        }
+        i += 1u64
+    }
+    r.finish()?
+    if w2.written_len() != len || !std.bytes.eq(enc[0u64..len], reenc[0u64..len]) {
+        return 0u64
+    }
+    len
+}
+
+test "budget_zero_alloc_slice_writer_and_reader_substrate_extrinsic_roundtrip" {
+    assert zero_alloc_substrate_extrinsic_stack_roundtrip()? > 100u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_dynamic_validate(schema: ScaleType, wire: [u8]) fails { ScaleError } {
+    validate_type(schema, wire, ScaleLimits.default())?
+}
+
+test "budget_zero_alloc_dynamic_validate_type_complex_schema" {
+    let schema: ScaleType = .Struct {
+        fields: [
+            ScaleField { name: "block", ty: .CompactU32 },
+            ScaleField { name: "hash", ty: .FixedBytes { len: 32u64 } },
+            ScaleField { name: "finalized", ty: .OptionBool },
+            ScaleField {
+                name: "outcome",
+                ty: .Result { ok: std.Box.new(ScaleType.U64), err: std.Box.new(ScaleType.U16) },
+            },
+            ScaleField { name: "spec", ty: .Str },
+            ScaleField { name: "nums", ty: .Sequence { elem: std.Box.new(ScaleType.CompactU128) } },
+        ],
+    }
+    let gw: ScaleWriter = ScaleWriter.new()
+    gw.write_compact_u32(12_345_678u32)
+    gw.write_bytes_32([0x99u8; 32])
+    gw.write_option_bool(.Some(true))
+    gw.write_result_tag(.Err)
+    gw.write_u16(5u16)
+    gw.write_str("kusama-1003000")?
+    gw.write_vec_len(3u64)?
+    gw.write_compact_u128(U128.zero())
+    gw.write_compact_u128(U128.from_u64(1_073_741_824u64))
+    gw.write_compact_u128(U128.max())
+    let wire: Vec<u8> = gw.into_vec()
+    zero_alloc_dynamic_validate(schema, wire.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// 2. Property Tests (`std.Tape`)
+// ---------------------------------------------------------------------------
+
+test "property_compact_u32_roundtrip_and_len" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let buf: [u8; 8] = [0u8; 8]
+    for _ in 0u64..64u64 {
+        let bucket: u64 = t.pick(5u64)
+        let v: u32 = if bucket == 0u64 {
+            t.pick(64u64).to_u32()
+        } else if bucket == 1u64 {
+            (64u64 + t.pick(16_320u64)).to_u32()
+        } else if bucket == 2u64 {
+            (16_384u64 + t.pick(1_000_000u64)).to_u32()
+        } else if bucket == 3u64 {
+            (1_073_741_824u64 + t.pick(1_000_000_000u64)).to_u32()
+        } else {
+            (t.pick(65_536u64).to_u32() << 16u32) | t.pick(65_536u64).to_u32()
+        }
+        let n: u64 = encode_compact_u32_into(v, mut buf)?
+        assert n == compact_len_u32(v)
+        let d: CompactU32Decoded = decode_compact_u32(buf[0u64..n])?
+        assert d.value == v && d.consumed == n
+    }
+}
+
+test "property_compact_u64_roundtrip_and_len" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let buf: [u8; 16] = [0u8; 16]
+    for _ in 0u64..64u64 {
+        let shift: u64 = t.pick(8u64) * 8u64
+        let base: u64 = (t.pick(65_536u64) << 16u64) | t.pick(65_536u64)
+        let v: u64 = if shift == 0u64 { base & 0x3Fu64 } else { (base << (shift & 31u64)) ^ (t.pick(256u64) << shift) }
+        let n: u64 = encode_compact_u64_into(v, mut buf)?
+        assert n == compact_len_u64(v)
+        let d: CompactU64Decoded = decode_compact_u64(buf[0u64..n])?
+        assert d.value == v && d.consumed == n
+    }
+}
+
+test "property_compact_u128_roundtrip_and_len" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let buf: [u8; 17] = [0u8; 17]
+    for _ in 0u64..64u64 {
+        let lo_a: u64 = (t.pick(65_536u64) << 48u64) | (t.pick(65_536u64) << 32u64)
+        let lo_b: u64 = (t.pick(65_536u64) << 16u64) | t.pick(65_536u64)
+        let hi_mode: u64 = t.pick(9u64)
+        let hi: u64 = if hi_mode == 0u64 {
+            0u64
+        } else {
+            let bshift: u64 = (hi_mode - 1u64) * 8u64
+            (1u64 + t.pick(255u64)) << bshift
+        }
+        let v: U128 = U128.new(lo_a | lo_b, hi)
+        let n: u64 = encode_compact_u128_into(v, mut buf)?
+        assert n == compact_len_u128(v)
+        let d: CompactU128Decoded = decode_compact_u128(buf[0u64..n])?
+        assert d.value == v && d.consumed == n
+    }
+}
+
+test "property_u128_and_i128_le_roundtrip_and_clz" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..48u64 {
+        let lo: u64 = (t.pick(65_536u64) << 32u64) | t.pick(65_536u64)
+        let hi: u64 = if t.pick(2u64) == 0u64 { 0u64 } else { (t.pick(65_536u64) << 48u64) | t.pick(65_536u64) }
+        let u: U128 = U128.new(lo, hi)
+        assert U128.from_le_bytes(u.to_le_bytes()) == u
+        let clz: u32 = u.leading_zeros()
+        assert clz <= 128u32
+        assert (clz == 128u32) == u.is_zero()
+        assert (clz >= 64u32) == u.fits_u64()
+
+        let s: I128 = I128.from_u128_bits(u)
+        assert I128.from_le_bytes(s.to_le_bytes()) == s
+    }
+}
+
+test "property_slice_writer_equals_growable_writer" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let buf: [u8; 256] = [0u8; 256]
+    for _ in 0u64..32u64 {
+        let sw: SliceScaleWriter = SliceScaleWriter.new()
+        let gw: ScaleWriter = ScaleWriter.with_capacity(256u64)
+
+        let b: bool = t.pick(2u64) == 1u64
+        let ob_k: u64 = t.pick(3u64)
+        let ob: Option<bool> = if ob_k == 0u64 { .None } else if ob_k == 1u64 { .Some(true) } else { .Some(false) }
+        let u16v: u16 = t.pick(65_536u64).to_u16()
+        let u32v: u32 = (t.pick(65_536u64).to_u32() << 16u32) | t.pick(65_536u64).to_u32()
+        let u64v: u64 = (t.pick(65_536u64) << 40u64) | t.pick(65_536u64)
+        let u128v: U128 = U128.new(u64v, t.pick(65_536u64))
+        let plen: u64 = t.pick(32u64)
+        let raw: [u8; 32] = [0u8; 32]
+        let i: u64 = 0u64
+        while i < plen {
+            raw[i] = t.pick(256u64).to_u8()
+            i += 1u64
+        }
+
+        sw.write_bool(mut buf, b)?
+        gw.write_bool(b)
+        sw.write_option_bool(mut buf, ob)?
+        gw.write_option_bool(ob)
+        sw.write_u16(mut buf, u16v)?
+        gw.write_u16(u16v)
+        sw.write_compact_u32(mut buf, u32v)?
+        gw.write_compact_u32(u32v)
+        sw.write_compact_u64(mut buf, u64v)?
+        gw.write_compact_u64(u64v)
+        sw.write_compact_u128(mut buf, u128v)?
+        gw.write_compact_u128(u128v)
+        sw.write_bytes(mut buf, raw[0u64..plen])?
+        gw.write_bytes(raw[0u64..plen])?
+
+        assert sw.written_len() == gw.len()
+        assert std.bytes.eq(buf[0u64..sw.written_len()], gw.view_of())
+
+        let r: ScaleReader = ScaleReader.new(buf[0u64..sw.written_len()])
+        assert r.read_bool()? == b
+        assert r.read_option_bool()? == ob
+        assert r.read_u16()? == u16v
+        assert r.read_compact_u32()? == u32v
+        assert r.read_compact_u64()? == u64v
+        assert r.read_compact_u128()? == u128v
+        assert std.bytes.eq(r.read_bytes_view()?, raw[0u64..plen])
+        r.finish()?
+    }
+}
+
+test "property_dynamic_codec_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let schema: ScaleType = .Struct {
+        fields: [
+            ScaleField { name: "id", ty: .CompactU32 },
+            ScaleField { name: "active", ty: .OptionBool },
+            ScaleField {
+                name: "res",
+                ty: .Result { ok: std.Box.new(ScaleType.CompactU64), err: std.Box.new(ScaleType.U8) },
+            },
+            ScaleField { name: "data", ty: .Bytes },
+        ],
+    }
+    for _ in 0u64..24u64 {
+        let id: u32 = t.pick(2_000_000_000u64).to_u32()
+        let ak: u64 = t.pick(3u64)
+        let active: Option<bool> = if ak == 0u64 { .None } else if ak == 1u64 { .Some(true) } else { .Some(false) }
+        let res_val: ScaleValue = if t.pick(2u64) == 0u64 {
+            .ResultOk(std.Box.new(ScaleValue.U64((t.pick(65_536u64) << 32u64) | t.pick(65_536u64))))
+        } else {
+            .ResultErr(std.Box.new(ScaleValue.U8(t.pick(256u64).to_u8())))
+        }
+        let dlen: u64 = t.pick(20u64)
+        let dv: Vec<u8> = Vec.with_capacity<u8>(dlen)
+        let k: u64 = 0u64
+        while k < dlen {
+            dv.push(t.pick(256u64).to_u8())
+            k += 1u64
+        }
+        let v: ScaleValue = .Struct([
+            .U32(id),
+            .OptionBool(active),
+            move res_val,
+            .Bytes(move dv),
+        ])
+        let wire: Vec<u8> = encode_value(schema, v)?
+        validate_type(schema, wire.view_of(), ScaleLimits.default())?
+        let dec: ScaleValue = decode_value(schema, wire.view_of(), ScaleLimits.default())?
+        assert dec == v
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Tests (`std.Tape`)
+// ---------------------------------------------------------------------------
+
+test "fuzz_zero_traps_arbitrary_bytes_all_decoders" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let schema: ScaleType = .Struct {
+        fields: [
+            ScaleField { name: "a", ty: .CompactU32 },
+            ScaleField { name: "b", ty: .OptionBool },
+            ScaleField { name: "c", ty: .Str },
+            ScaleField { name: "d", ty: .Sequence { elem: std.Box.new(ScaleType.CompactU128) } },
+        ],
+    }
+    let lim: ScaleLimits = ScaleLimits { max_bytes_len: 512u64, max_items: 64u64, max_depth: 16u32 }
+
+    for _ in 0u64..48u64 {
+        let len: u64 = t.pick(128u64)
+        let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+        let i: u64 = 0u64
+        while i < len {
+            buf.push(t.pick(256u64).to_u8())
+            i += 1u64
+        }
+        let sl: [u8] = buf.view_of()
+        let _ = try { decode_compact_u8(sl)? }
+        let _ = try { decode_compact_u16(sl)? }
+        let _ = try { decode_compact_u32(sl)? }
+        let _ = try { decode_compact_u64(sl)? }
+        let _ = try { decode_compact_u128(sl)? }
+
+        let r: ScaleReader = ScaleReader.with_limits(sl, lim)
+        let _ = try { r.read_bool()? }
+        let _ = try { r.read_option_bool()? }
+        let _ = try { r.read_result_tag()? }
+        let _ = try { r.read_bytes_view()? }
+        let _ = try { r.read_str_view()? }
+        let _ = try { r.read_u128()? }
+        let _ = try { r.finish()? }
+
+        let _ = try { validate_type(schema, sl, lim)? }
+        let _ = try { decode_value(schema, sl, lim)? }
+    }
+}
+
+test "fuzz_zero_traps_mutated_and_truncated_extrinsics" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let gw: ScaleWriter = ScaleWriter.new()
+    gw.write_compact_u32(100_000u32)
+    gw.write_bytes_32([0x55u8; 32])
+    gw.write_compact_u64(1_735_650_000_000u64)
+    gw.write_compact_u128(U128.new(999_999u64, 7u64))
+    gw.write_option_bool(.Some(false))
+    gw.write_result_tag(.Ok)
+    gw.write_u64(42u64)
+    gw.write_str("polkadot-runtime")?
+    let base: Vec<u8> = gw.into_vec()
+
+    let schema: ScaleType = .Struct {
+        fields: [
+            ScaleField { name: "block", ty: .CompactU32 },
+            ScaleField { name: "parent", ty: .FixedBytes { len: 32u64 } },
+            ScaleField { name: "ts", ty: .CompactU64 },
+            ScaleField { name: "iss", ty: .CompactU128 },
+            ScaleField { name: "fin", ty: .OptionBool },
+            ScaleField {
+                name: "out",
+                ty: .Result { ok: std.Box.new(ScaleType.U64), err: std.Box.new(ScaleType.U16) },
+            },
+            ScaleField { name: "spec", ty: .Str },
+        ],
+    }
+    let lim: ScaleLimits = ScaleLimits.strict()
+    for _ in 0u64..48u64 {
+        let m: Vec<u8> = base.clone()
+        let flips: u64 = 1u64 + t.pick(6u64)
+        let f: u64 = 0u64
+        while f < flips {
+            let p: u64 = t.pick(m.len())
+            m[p] = t.pick(256u64).to_u8()
+            f += 1u64
+        }
+        let cut: u64 = t.pick(m.len() + 1u64)
+        let sl: [u8] = m.view_of()[0u64..cut]
+        let _ = try { validate_type(schema, sl, lim)? }
+        let _ = try { decode_value(schema, sl, lim)? }
+    }
+}

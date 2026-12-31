@@ -1,0 +1,402 @@
+/// Comprehensive Polkadot / Substrate SCALE v3 Compact Integer & 128-bit integer
+/// test suite covering all official spec vectors, canonicality rejection across all
+/// 4 modes, target-width overflow, truncation, and `U128`/`I128` helpers (18 tests).
+namespace scale_codec
+
+priv fn assert_compact_u32_hex(val: u32, want: [u8]) fails { ScaleError } {
+    assert compact_len_u32(val) == want.len()
+    let buf: [u8; 8] = [0u8; 8]
+    let n: u64 = encode_compact_u32_into(val, mut buf)?
+    assert n == want.len()
+    assert std.bytes.eq(buf[0u64..n], want)
+
+    let dec32: CompactU32Decoded = decode_compact_u32(want)?
+    assert dec32.value == val && dec32.consumed == want.len()
+
+    let dec64: CompactU64Decoded = decode_compact_u64(want)?
+    assert dec64.value == val.to_u64() && dec64.consumed == want.len()
+
+    let dec128: CompactU128Decoded = decode_compact_u128(want)?
+    assert dec128.value == U128.from_u32(val) && dec128.consumed == want.len()
+}
+
+priv fn assert_compact_u64_hex(val: u64, want: [u8]) fails { ScaleError } {
+    assert compact_len_u64(val) == want.len()
+    let buf: [u8; 16] = [0u8; 16]
+    let n: u64 = encode_compact_u64_into(val, mut buf)?
+    assert n == want.len()
+    assert std.bytes.eq(buf[0u64..n], want)
+
+    let dec64: CompactU64Decoded = decode_compact_u64(want)?
+    assert dec64.value == val && dec64.consumed == want.len()
+
+    let dec128: CompactU128Decoded = decode_compact_u128(want)?
+    assert dec128.value == U128.from_u64(val) && dec128.consumed == want.len()
+}
+
+priv fn assert_compact_u128_roundtrip_len(val: U128, want_len: u64) fails { ScaleError } {
+    assert compact_len_u128(val) == want_len
+    let buf: [u8; 17] = [0u8; 17]
+    let n: u64 = encode_compact_u128_into(val, mut buf)?
+    assert n == want_len
+    let dec: CompactU128Decoded = decode_compact_u128(buf[0u64..n])?
+    assert dec.value == val && dec.consumed == want_len
+}
+
+test "compact_spec_vectors_single_two_four_and_big_mode" {
+    assert_compact_u32_hex(0u32, [0x00u8])?
+    assert_compact_u32_hex(1u32, [0x04u8])?
+    assert_compact_u32_hex(42u32, [0xA8u8])?
+    assert_compact_u32_hex(63u32, [0xFCu8])?
+    assert_compact_u32_hex(64u32, [0x01u8, 0x01u8])?
+    assert_compact_u32_hex(16_383u32, [0xFDu8, 0xFFu8])?
+    assert_compact_u32_hex(16_384u32, [0x02u8, 0x00u8, 0x01u8, 0x00u8])?
+    assert_compact_u32_hex(1_073_741_823u32, [0xFEu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+    assert_compact_u32_hex(1_073_741_824u32, [0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x40u8])?
+    assert_compact_u32_hex(0xFFFF_FFFFu32, [0x03u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+}
+
+test "compact_u64_spec_vectors_full_byte_boundaries" {
+    assert_compact_u64_hex(0u64, [0x00u8])?
+    assert_compact_u64_hex(63u64, [0xFCu8])?
+    assert_compact_u64_hex(64u64, [0x01u8, 0x01u8])?
+    assert_compact_u64_hex(16_383u64, [0xFDu8, 0xFFu8])?
+    assert_compact_u64_hex(16_384u64, [0x02u8, 0x00u8, 0x01u8, 0x00u8])?
+    assert_compact_u64_hex(1_073_741_823u64, [0xFEu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+    assert_compact_u64_hex(1_073_741_824u64, [0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x40u8])?
+    assert_compact_u64_hex(0xFFFF_FFFFu64, [0x03u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+    assert_compact_u64_hex(1u64 << 32u64, [0x07u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8])?
+    assert_compact_u64_hex(1u64 << 40u64, [0x0Bu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8])?
+    assert_compact_u64_hex(1u64 << 48u64, [0x0Fu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8])?
+    assert_compact_u64_hex((1u64 << 56u64) - 1u64, [0x0Fu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+    assert_compact_u64_hex(1u64 << 56u64, [0x13u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8])?
+    assert_compact_u64_hex(std.u64.MAX, [0x13u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+    assert_compact_u64_hex(std.u64.MAX - 1u64, [0x13u8, 0xFEu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+    assert_compact_u64_hex(std.u64.MAX << 8u64, [0x13u8, 0x00u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+    assert_compact_u64_hex(std.u64.MAX << 16u64, [0x13u8, 0x00u8, 0x00u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+}
+
+test "compact_u128_spec_vectors_all_17_lengths" {
+    assert_compact_u128_roundtrip_len(U128.zero(), 1u64)?
+    assert_compact_u128_roundtrip_len(U128.from_u64(63u64), 1u64)?
+    assert_compact_u128_roundtrip_len(U128.from_u64(64u64), 2u64)?
+    assert_compact_u128_roundtrip_len(U128.from_u64(16_383u64), 2u64)?
+    assert_compact_u128_roundtrip_len(U128.from_u64(16_384u64), 4u64)?
+    assert_compact_u128_roundtrip_len(U128.from_u64(1_073_741_823u64), 4u64)?
+    assert_compact_u128_roundtrip_len(U128.from_u64(1_073_741_824u64), 5u64)?
+    assert_compact_u128_roundtrip_len(U128.from_u64(0xFFFF_FFFFu64), 5u64)?
+    assert_compact_u128_roundtrip_len(U128.from_u64(1u64 << 32u64), 6u64)?
+    assert_compact_u128_roundtrip_len(U128.from_u64(1u64 << 40u64), 7u64)?
+    assert_compact_u128_roundtrip_len(U128.from_u64(1u64 << 48u64), 8u64)?
+    assert_compact_u128_roundtrip_len(U128.from_u64((1u64 << 56u64) - 1u64), 8u64)?
+    assert_compact_u128_roundtrip_len(U128.from_u64(1u64 << 56u64), 9u64)?
+    assert_compact_u128_roundtrip_len(U128.from_u64(std.u64.MAX), 9u64)?
+    assert_compact_u128_roundtrip_len(U128.new(0u64, 1u64), 10u64)?
+    assert_compact_u128_roundtrip_len(U128.new(0u64, 1u64 << 8u64), 11u64)?
+    assert_compact_u128_roundtrip_len(U128.new(0u64, 1u64 << 16u64), 12u64)?
+    assert_compact_u128_roundtrip_len(U128.new(0u64, 1u64 << 24u64), 13u64)?
+    assert_compact_u128_roundtrip_len(U128.new(0u64, 1u64 << 32u64), 14u64)?
+    assert_compact_u128_roundtrip_len(U128.new(0u64, 1u64 << 40u64), 15u64)?
+    assert_compact_u128_roundtrip_len(U128.new(0u64, 1u64 << 48u64), 16u64)?
+    assert_compact_u128_roundtrip_len(U128.new(std.u64.MAX, (1u64 << 56u64) - 1u64), 16u64)?
+    assert_compact_u128_roundtrip_len(U128.new(0u64, 1u64 << 56u64), 17u64)?
+    assert_compact_u128_roundtrip_len(U128.max(), 17u64)?
+
+    // Verify exact prefix & payload bytes for U128.max()
+    let max_buf: [u8; 17] = [0u8; 17]
+    let n: u64 = encode_compact_u128_into(U128.max(), mut max_buf)?
+    assert n == 17u64
+    assert max_buf[0u64] == 0x33u8
+    let i: u64 = 1u64
+    while i < 17u64 {
+        assert max_buf[i] == 0xFFu8
+        i += 1u64
+    }
+}
+
+test "compact_u8_boundaries_and_overflow" {
+    let vals: [u8; 5] = [0u8, 1u8, 63u8, 64u8, 255u8]
+    let lens: [u64; 5] = [1u64, 1u64, 1u64, 2u64, 2u64]
+    let buf: [u8; 4] = [0u8; 4]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        assert compact_len_u8(vals[i]) == lens[i]
+        let n: u64 = encode_compact_u8_into(vals[i], mut buf)?
+        assert n == lens[i]
+        let d: CompactU8Decoded = decode_compact_u8(buf[0u64..n])?
+        assert d.value == vals[i] && d.consumed == n
+        i += 1u64
+    }
+    // 256 encoded as Compact<u32> -> [0x01, 0x04] must overflow Compact<u8>
+    let r256: Result<CompactU8Decoded, ScaleError> = try { decode_compact_u8([0x01u8, 0x04u8])? }
+    assert r256 is .Err(.CompactOverflow { target_bits: 8u8, .. })
+    // Mode 0b10 overflows u8
+    let r4: Result<CompactU8Decoded, ScaleError> = try { decode_compact_u8([0x02u8, 0x00u8, 0x01u8, 0x00u8])? }
+    assert r4 is .Err(.CompactOverflow { target_bits: 8u8, .. })
+}
+
+test "compact_u16_boundaries_and_overflow" {
+    let vals: [u16; 6] = [0u16, 63u16, 64u16, 16_383u16, 16_384u16, 65_535u16]
+    let lens: [u64; 6] = [1u64, 1u64, 2u64, 2u64, 4u64, 4u64]
+    let buf: [u8; 4] = [0u8; 4]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert compact_len_u16(vals[i]) == lens[i]
+        let n: u64 = encode_compact_u16_into(vals[i], mut buf)?
+        assert n == lens[i]
+        let d: CompactU16Decoded = decode_compact_u16(buf[0u64..n])?
+        assert d.value == vals[i] && d.consumed == n
+        i += 1u64
+    }
+    // 65536 encoded as 4-byte compact -> ((65536 << 2) | 2) = 0x0004_0002 LE = [0x02, 0x00, 0x04, 0x00]
+    let r65536: Result<CompactU16Decoded, ScaleError> = try { decode_compact_u16([0x02u8, 0x00u8, 0x04u8, 0x00u8])? }
+    assert r65536 is .Err(.CompactOverflow { target_bits: 16u8, .. })
+    // Mode 0b11 overflows u16
+    let rbig: Result<CompactU16Decoded, ScaleError> = try { decode_compact_u16([0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x40u8])? }
+    assert rbig is .Err(.CompactOverflow { target_bits: 16u8, .. })
+}
+
+test "compact_reject_non_canonical_two_byte_mode" {
+    // 0 encoded in 2B mode -> [0x01, 0x00]; 63 encoded in 2B mode -> [0xFD, 0x00]
+    let bad0: [u8; 2] = [0x01u8, 0x00u8]
+    let bad63: [u8; 2] = [0xFDu8, 0x00u8]
+
+    let e8: Result<CompactU8Decoded, ScaleError> = try { decode_compact_u8(bad0)? }
+    let e16: Result<CompactU16Decoded, ScaleError> = try { decode_compact_u16(bad63)? }
+    let e32a: Result<CompactU32Decoded, ScaleError> = try { decode_compact_u32(bad0)? }
+    let e32b: Result<CompactU32Decoded, ScaleError> = try { decode_compact_u32(bad63)? }
+    let e64: Result<CompactU64Decoded, ScaleError> = try { decode_compact_u64(bad63)? }
+    let e128: Result<CompactU128Decoded, ScaleError> = try { decode_compact_u128(bad0)? }
+
+    assert e8 is .Err(.NonCanonicalCompact { mode: 1u8, .. })
+    assert e16 is .Err(.NonCanonicalCompact { mode: 1u8, .. })
+    assert e32a is .Err(.NonCanonicalCompact { mode: 1u8, .. })
+    assert e32b is .Err(.NonCanonicalCompact { mode: 1u8, .. })
+    assert e64 is .Err(.NonCanonicalCompact { mode: 1u8, .. })
+    assert e128 is .Err(.NonCanonicalCompact { mode: 1u8, .. })
+}
+
+test "compact_reject_non_canonical_four_byte_mode" {
+    // 0 in 4B mode -> [0x02, 0x00, 0x00, 0x00]; 16383 in 4B mode -> ((16383 << 2) | 2) = 0x0000_FFFE
+    let bad0: [u8; 4] = [0x02u8, 0x00u8, 0x00u8, 0x00u8]
+    let bad16383: [u8; 4] = [0xFEu8, 0xFFu8, 0x00u8, 0x00u8]
+
+    let e16: Result<CompactU16Decoded, ScaleError> = try { decode_compact_u16(bad16383)? }
+    let e32a: Result<CompactU32Decoded, ScaleError> = try { decode_compact_u32(bad0)? }
+    let e32b: Result<CompactU32Decoded, ScaleError> = try { decode_compact_u32(bad16383)? }
+    let e64: Result<CompactU64Decoded, ScaleError> = try { decode_compact_u64(bad16383)? }
+    let e128: Result<CompactU128Decoded, ScaleError> = try { decode_compact_u128(bad16383)? }
+
+    assert e16 is .Err(.NonCanonicalCompact { mode: 2u8, .. })
+    assert e32a is .Err(.NonCanonicalCompact { mode: 2u8, .. })
+    assert e32b is .Err(.NonCanonicalCompact { mode: 2u8, .. })
+    assert e64 is .Err(.NonCanonicalCompact { mode: 2u8, .. })
+    assert e128 is .Err(.NonCanonicalCompact { mode: 2u8, .. })
+}
+
+test "compact_reject_non_canonical_big_mode_4_bytes" {
+    // Big-int 4B with 0 and with 2^30 - 1 (0x3FFF_FFFF) must both fail
+    let bad0: [u8; 5] = [0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    let bad_max4: [u8; 5] = [0x03u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x3Fu8]
+
+    let e32a: Result<CompactU32Decoded, ScaleError> = try { decode_compact_u32(bad0)? }
+    let e32b: Result<CompactU32Decoded, ScaleError> = try { decode_compact_u32(bad_max4)? }
+    let e64: Result<CompactU64Decoded, ScaleError> = try { decode_compact_u64(bad_max4)? }
+    let e128: Result<CompactU128Decoded, ScaleError> = try { decode_compact_u128(bad_max4)? }
+
+    assert e32a is .Err(.NonCanonicalCompact { mode: 3u8, .. })
+    assert e32b is .Err(.NonCanonicalCompact { mode: 3u8, .. })
+    assert e64 is .Err(.NonCanonicalCompact { mode: 3u8, .. })
+    assert e128 is .Err(.NonCanonicalCompact { mode: 3u8, .. })
+}
+
+test "compact_reject_non_canonical_big_mode_zero_msb_5_to_16_bytes" {
+    // Upstream parity-scale-codec `should_avoid_overlapping_definition`:
+    // For every big-int byte length s in 5..=16, all 0xFF bytes followed by MSB 0x00 must fail.
+    let buf: [u8; 17] = [0u8; 17]
+    let s: u64 = 5u64
+    while s <= 16u64 {
+        buf[0u64] = 0x03u8 | (((s - 4u64).to_u8()) << 2u8)
+        let j: u64 = 1u64
+        while j < s {
+            buf[j] = 0xFFu8
+            j += 1u64
+        }
+        buf[s] = 0x00u8
+        let sl: [u8] = buf[0u64..s + 1u64]
+        if s <= 8u64 {
+            let r64: Result<CompactU64Decoded, ScaleError> = try { decode_compact_u64(sl)? }
+            assert r64 is .Err(.NonCanonicalCompact { mode: 3u8, .. })
+        }
+        let r128: Result<CompactU128Decoded, ScaleError> = try { decode_compact_u128(sl)? }
+        assert r128 is .Err(.NonCanonicalCompact { mode: 3u8, .. })
+        s += 1u64
+    }
+}
+
+test "compact_reject_target_width_overflow" {
+    // 5-byte payload (0x07) overflows u32
+    let p5: [u8; 6] = [0x07u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+    let e32: Result<CompactU32Decoded, ScaleError> = try { decode_compact_u32(p5)? }
+    assert e32 is .Err(.CompactOverflow { byte_len: 5u8, target_bits: 32u8, .. })
+
+    // 9-byte payload (0x17) overflows u64
+    let p9: [u8; 10] = [0x17u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    let e64: Result<CompactU64Decoded, ScaleError> = try { decode_compact_u64(p9)? }
+    assert e64 is .Err(.CompactOverflow { byte_len: 9u8, target_bits: 64u8, .. })
+
+    // 17-byte payload (0x37) overflows u128
+    let p17: [u8; 18] = [0x37u8; 18]
+    let e128: Result<CompactU128Decoded, ScaleError> = try { decode_compact_u128(p17)? }
+    assert e128 is .Err(.CompactOverflow { byte_len: 17u8, target_bits: 128u8, .. })
+
+    // Max prefix 0xFF (67 payload bytes) overflows all widths
+    let pmax: [u8; 1] = [0xFFu8]
+    let emax: Result<CompactU128Decoded, ScaleError> = try { decode_compact_u128(pmax)? }
+    assert emax is .Err(.CompactOverflow { byte_len: 67u8, target_bits: 128u8, .. })
+}
+
+test "compact_reject_truncated_inputs_all_modes" {
+    let e0: Result<CompactU32Decoded, ScaleError> = try { decode_compact_u32([])? }
+    assert e0 is .Err(.UnexpectedEof { needed: 1u64, available: 0u64, .. })
+
+    let e1: Result<CompactU32Decoded, ScaleError> = try { decode_compact_u32([0x01u8])? }
+    assert e1 is .Err(.UnexpectedEof { needed: 2u64, available: 1u64, .. })
+
+    let e2: Result<CompactU32Decoded, ScaleError> = try { decode_compact_u32([0x02u8, 0x00u8, 0x01u8])? }
+    assert e2 is .Err(.UnexpectedEof { needed: 4u64, available: 3u64, .. })
+
+    let e3: Result<CompactU32Decoded, ScaleError> = try { decode_compact_u32([0x03u8, 0x00u8, 0x00u8, 0x00u8])? }
+    assert e3 is .Err(.UnexpectedEof { needed: 5u64, available: 4u64, .. })
+
+    let e64: Result<CompactU64Decoded, ScaleError> = try { decode_compact_u64([0x13u8, 1u8, 2u8, 3u8])? }
+    assert e64 is .Err(.UnexpectedEof { needed: 9u64, available: 4u64, .. })
+
+    let e128: Result<CompactU128Decoded, ScaleError> = try { decode_compact_u128([0x33u8, 1u8, 2u8, 3u8, 4u8])? }
+    assert e128 is .Err(.UnexpectedEof { needed: 17u64, available: 5u64, .. })
+}
+
+test "compact_encode_buffer_too_small_errors" {
+    let empty: [u8; 0] = []
+    let one: [u8; 1] = [0u8; 1]
+    let three: [u8; 3] = [0u8; 3]
+    let four: [u8; 4] = [0u8; 4]
+    let sixteen: [u8; 16] = [0u8; 16]
+
+    let r0: Result<u64, ScaleError> = try { encode_compact_u32_into(0u32, mut empty)? }
+    let r1: Result<u64, ScaleError> = try { encode_compact_u32_into(64u32, mut one)? }
+    let r2: Result<u64, ScaleError> = try { encode_compact_u32_into(16_384u32, mut three)? }
+    let r3: Result<u64, ScaleError> = try { encode_compact_u32_into(1_073_741_824u32, mut four)? }
+    let r128: Result<u64, ScaleError> = try { encode_compact_u128_into(U128.max(), mut sixteen)? }
+
+    assert r0 is .Err(.BufferTooSmall { needed: 1u64, available: 0u64 })
+    assert r1 is .Err(.BufferTooSmall { needed: 2u64, available: 1u64 })
+    assert r2 is .Err(.BufferTooSmall { needed: 4u64, available: 3u64 })
+    assert r3 is .Err(.BufferTooSmall { needed: 5u64, available: 4u64 })
+    assert r128 is .Err(.BufferTooSmall { needed: 17u64, available: 16u64 })
+}
+
+test "compact_decode_at_nonzero_offset" {
+    let wire: [u8; 11] = [0xAAu8, 0xBBu8, 0x01u8, 0x01u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x40u8, 0xFCu8, 0xCCu8]
+    let d1: CompactU32Decoded = decode_compact_u32_at(wire, 2u64)?
+    assert d1.value == 64u32 && d1.consumed == 2u64
+    let d2: CompactU64Decoded = decode_compact_u64_at(wire, 4u64)?
+    assert d2.value == 1_073_741_824u64 && d2.consumed == 5u64
+    let d3: CompactU128Decoded = decode_compact_u128_at(wire, 9u64)?
+    assert d3.value == U128.from_u64(63u64) && d3.consumed == 1u64
+}
+
+test "u128_helpers_from_to_le_bytes_and_leading_zeros" {
+    assert U128.zero().leading_zeros() == 128u32
+    assert U128.from_u64(1u64).leading_zeros() == 127u32
+    assert U128.from_u64(0x8000_0000_0000_0000u64).leading_zeros() == 64u32
+    assert U128.new(0u64, 1u64).leading_zeros() == 63u32
+    assert U128.max().leading_zeros() == 0u32
+
+    let v: U128 = U128.new(0x0807_0605_0403_0201u64, 0x100F_0E0D_0C0B_0A09u64)
+    let le: [u8; 16] = v.to_le_bytes()
+    assert le[0u64] == 0x01u8 && le[7u64] == 0x08u8 && le[8u64] == 0x09u8 && le[15u64] == 0x10u8
+    assert U128.from_le_bytes(le) == v
+    assert U128.from_le_slice(le)? == v
+
+    let short: [u8; 15] = [0u8; 15]
+    let er: Result<U128, ScaleError> = try { U128.from_le_slice(short)? }
+    assert er is .Err(.UnexpectedEof { needed: 16u64, available: 15u64, .. })
+}
+
+test "u128_predicates_and_ordering" {
+    assert U128.zero().is_zero()
+    assert !U128_ONE.is_zero()
+    assert U128.from_u32(42u32).fits_u32()
+    assert U128.from_u64(0x1_0000_0000u64).fits_u64()
+    assert !U128.from_u64(0x1_0000_0000u64).fits_u32()
+    assert !U128.new(0u64, 1u64).fits_u64()
+    assert U128.from_u64(99u64).to_u64_checked() == .Some(99u64)
+    assert U128.new(99u64, 1u64).to_u64_checked() == .None
+
+    assert U128.cmp_val(U128.new(10u64, 0u64), U128.new(1u64, 1u64)) == .Less
+    assert U128.cmp_val(U128.new(1u64, 2u64), U128.new(999u64, 1u64)) == .Greater
+    assert U128.cmp_val(U128.new(5u64, 7u64), U128.new(5u64, 7u64)) == .Equal
+}
+
+test "i128_sign_extension_and_le_bytes_roundtrip" {
+    let neg1: I128 = I128.from_i64(-1i64)
+    assert neg1.is_negative()
+    assert neg1.lo == std.u64.MAX && neg1.hi == std.u64.MAX
+
+    let pos42: I128 = I128.from_i64(42i64)
+    assert !pos42.is_negative()
+    assert pos42.lo == 42u64 && pos42.hi == 0u64
+
+    assert I128_MIN.is_negative()
+    assert !I128_MAX.is_negative()
+    assert I128.from_le_bytes(I128_MIN.to_le_bytes()) == I128_MIN
+    assert I128.from_le_bytes(neg1.to_le_bytes()) == neg1
+    assert I128.from_u128_bits(neg1.to_u128_bits()) == neg1
+}
+
+test "compact_len_matches_encoded_len_all_widths" {
+    let sw: SliceScaleWriter = SliceScaleWriter.new()
+    let buf: [u8; 64] = [0u8; 64]
+    sw.write_compact_u8(mut buf, 200u8)?
+    sw.write_compact_u16(mut buf, 50_000u16)?
+    sw.write_compact_u32(mut buf, 2_000_000_000u32)?
+    sw.write_compact_u64(mut buf, 0x0102_0304_0506_0708u64)?
+    sw.write_compact_u128(mut buf, U128.new(0xDEAD_BEEF_CAFE_BABEu64, 0x0000_0000_0001_0203u64))?
+    let expected_total: u64 = compact_len_u8(200u8)
+        + compact_len_u16(50_000u16)
+        + compact_len_u32(2_000_000_000u32)
+        + compact_len_u64(0x0102_0304_0506_0708u64)
+        + compact_len_u128(U128.new(0xDEAD_BEEF_CAFE_BABEu64, 0x0000_0000_0001_0203u64))
+    assert sw.written_len() == expected_total
+}
+
+test "compact_writer_vs_slice_writer_parity" {
+    let vals64: [u64; 8] = [
+        0u64,
+        63u64,
+        64u64,
+        16_383u64,
+        16_384u64,
+        1_073_741_823u64,
+        1_073_741_824u64,
+        std.u64.MAX,
+    ]
+    let sw: SliceScaleWriter = SliceScaleWriter.new()
+    let buf: [u8; 128] = [0u8; 128]
+    let gw: ScaleWriter = ScaleWriter.with_capacity(128u64)
+
+    let i: u64 = 0u64
+    while i < 8u64 {
+        sw.write_compact_u64(mut buf, vals64[i])?
+        gw.write_compact_u64(vals64[i])
+        i += 1u64
+    }
+    sw.write_compact_u128(mut buf, U128.new(12345u64, 67890u64))?
+    gw.write_compact_u128(U128.new(12345u64, 67890u64))
+    sw.write_compact_u128(mut buf, U128.max())?
+    gw.write_compact_u128(U128.max())
+
+    assert sw.written_len() == gw.len()
+    assert std.bytes.eq(buf[0u64..sw.written_len()], gw.view_of())
+}

@@ -1,0 +1,568 @@
+/// Tests for `ScaleReader`, `SliceScaleWriter`, `ScaleWriter`, Polkadot SCALE v3
+/// primitive/composite wire vectors (`Option<bool>`, `Option<T>`, `Result<T, E>`,
+/// UTF-8 strings, Substrate extrinsics), anti-DoS limits, and dynamic `ScaleType`/`ScaleValue`
+/// codec (20 tests).
+namespace scale_codec
+
+test "primitives_bool_strict_encoding_and_rejection" {
+    let w: ScaleWriter = ScaleWriter.new()
+    w.write_bool(false)
+    w.write_bool(true)
+    assert std.bytes.eq(w.view_of(), [0x00u8, 0x01u8])
+
+    let r: ScaleReader = ScaleReader.new(w.view_of())
+    assert !r.read_bool()?
+    assert r.read_bool()?
+    r.finish()?
+
+    let bad: u8 = 2u8
+    loop {
+        let rb: ScaleReader = ScaleReader.new([bad])
+        let res: Result<bool, ScaleError> = try { rb.read_bool()? }
+        assert res is .Err(.InvalidBool { offset: 0u64, .. })
+        assert rb.pos() == 0u64
+        if bad == 255u8 { break }
+        bad += 1u8
+    }
+}
+
+test "primitives_integer_le_exact_bytes" {
+    let w: ScaleWriter = ScaleWriter.with_capacity(64u64)
+    w.write_u8(0xABu8)
+    w.write_i8(-42i8)
+    w.write_u16(0x1234u16)
+    w.write_i16(-1000i16)
+    w.write_u32(0x1122_3344u32)
+    w.write_i32(-123_456_789i32)
+    w.write_u64(0x0102_0304_0506_0708u64)
+    w.write_i64(-9_000_000_000_000i64)
+    w.write_u128(U128.new(0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64))
+    w.write_i128(I128.from_i64(-777i64))
+    w.write_f32(3.5f32)
+    w.write_f64(-12.25f64)
+
+    let wire: Vec<u8> = w.into_vec()
+    // Verify little-endian order of u16 (0x1234 -> 34 12) and u32 (0x11223344 -> 44 33 22 11)
+    assert wire[2u64] == 0x34u8 && wire[3u64] == 0x12u8
+    assert wire[6u64] == 0x44u8 && wire[7u64] == 0x33u8 && wire[8u64] == 0x22u8 && wire[9u64] == 0x11u8
+
+    let r: ScaleReader = ScaleReader.new(wire.view_of())
+    assert r.read_u8()? == 0xABu8
+    assert r.read_i8()? == -42i8
+    assert r.read_u16()? == 0x1234u16
+    assert r.read_i16()? == -1000i16
+    assert r.read_u32()? == 0x1122_3344u32
+    assert r.read_i32()? == -123_456_789i32
+    assert r.read_u64()? == 0x0102_0304_0506_0708u64
+    assert r.read_i64()? == -9_000_000_000_000i64
+    assert r.read_u128()? == U128.new(0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64)
+    assert r.read_i128()? == I128.from_i64(-777i64)
+    assert r.read_f32()? == 3.5f32
+    assert r.read_f64()? == -12.25f64
+    r.finish()?
+}
+
+test "option_bool_one_byte_special_encoding_and_rejection" {
+    // Upstream parity-scale-codec vector:
+    // vec![OptionBool(Some(true)), OptionBool(Some(false)), OptionBool(None)] -> 0c 01 02 00
+    let w: ScaleWriter = ScaleWriter.new()
+    w.write_vec_len(3u64)?
+    w.write_option_bool(.Some(true))
+    w.write_option_bool(.Some(false))
+    w.write_option_bool(.None)
+    assert std.bytes.eq(w.view_of(), [0x0Cu8, 0x01u8, 0x02u8, 0x00u8])
+
+    let r: ScaleReader = ScaleReader.new(w.view_of())
+    assert r.read_vec_len()? == 3u64
+    assert r.read_option_bool()? == .Some(true)
+    assert r.read_option_bool()? == .Some(false)
+    assert r.read_option_bool()? == .None
+    r.finish()?
+
+    // Any byte >= 3 must fail `.InvalidOptionBool`
+    let bad: u8 = 3u8
+    loop {
+        let rb: ScaleReader = ScaleReader.new([bad])
+        let res: Result<Option<bool>, ScaleError> = try { rb.read_option_bool()? }
+        assert res is .Err(.InvalidOptionBool { offset: 0u64, .. })
+        if bad == 255u8 { break }
+        bad += 1u8
+    }
+}
+
+test "option_generic_tag_and_rejection" {
+    // Upstream: vec![Some(1i8), Some(-1i8), None] -> 0c 01 01 01 ff 00
+    let w: ScaleWriter = ScaleWriter.new()
+    w.write_vec_len(3u64)?
+    w.write_option_tag(true)
+    w.write_i8(1i8)
+    w.write_option_tag(true)
+    w.write_i8(-1i8)
+    w.write_option_tag(false)
+    assert std.bytes.eq(w.view_of(), [0x0Cu8, 0x01u8, 0x01u8, 0x01u8, 0xFFu8, 0x00u8])
+
+    let r: ScaleReader = ScaleReader.new(w.view_of())
+    assert r.read_vec_len()? == 3u64
+    assert r.read_option_tag()?
+    assert r.read_i8()? == 1i8
+    assert r.read_option_tag()?
+    assert r.read_i8()? == -1i8
+    assert !r.read_option_tag()?
+    r.finish()?
+
+    let rb: ScaleReader = ScaleReader.new([0x02u8])
+    let err: Result<bool, ScaleError> = try { rb.read_option_tag()? }
+    assert err is .Err(.InvalidOptionTag { offset: 0u64, raw: 2u8 })
+}
+
+test "result_tag_ok_err_and_rejection" {
+    let w: ScaleWriter = ScaleWriter.new()
+    w.write_result_tag(.Ok)
+    w.write_u64(42u64)
+    w.write_result_tag(.Err)
+    w.write_u16(0x0401u16)
+    let wire: Vec<u8> = w.into_vec()
+    assert wire[0u64] == 0x00u8
+    assert wire[9u64] == 0x01u8
+
+    let r: ScaleReader = ScaleReader.new(wire.view_of())
+    let t1: ResultTag = r.read_result_tag()?
+    assert t1.is_ok() && !t1.is_err() && t1.to_u8() == 0u8
+    assert r.read_u64()? == 42u64
+    let t2: ResultTag = r.read_result_tag()?
+    assert t2.is_err() && !t2.is_ok() && t2.to_u8() == 1u8
+    assert r.read_u16()? == 0x0401u16
+    r.finish()?
+
+    let rb: ScaleReader = ScaleReader.new([0x02u8])
+    let err: Result<ResultTag, ScaleError> = try { rb.read_result_tag()? }
+    assert err is .Err(.InvalidResultTag { offset: 0u64, raw: 2u8 })
+}
+
+test "upstream_string_and_vec_vectors" {
+    // "Hello, World!" -> 34 48 65 6c 6c 6f 2c 20 57 6f 72 6c 64 21
+    let ws: ScaleWriter = ScaleWriter.new()
+    ws.write_str("Hello, World!")?
+    assert std.bytes.eq(
+        ws.view_of(),
+        [0x34u8, 0x48u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8, 0x2Cu8, 0x20u8, 0x57u8, 0x6Fu8, 0x72u8, 0x6Cu8, 0x64u8, 0x21u8],
+    )
+    let rs: ScaleReader = ScaleReader.new(ws.view_of())
+    assert rs.read_string()? == "Hello, World!"
+    rs.finish()?
+
+    // Fibonacci Vec<u8> -> 28 00 01 01 02 03 05 08 0d 15 22
+    let wb: ScaleWriter = ScaleWriter.new()
+    wb.write_bytes([0u8, 1u8, 1u8, 2u8, 3u8, 5u8, 8u8, 13u8, 21u8, 34u8])?
+    assert std.bytes.eq(wb.view_of(), [0x28u8, 0x00u8, 0x01u8, 0x01u8, 0x02u8, 0x03u8, 0x05u8, 0x08u8, 0x0Du8, 0x15u8, 0x22u8])
+    let rb: ScaleReader = ScaleReader.new(wb.view_of())
+    let bv: Vec<u8> = rb.read_bytes_vec()?
+    assert bv.len() == 10u64 && bv[9u64] == 34u8
+    rb.finish()?
+
+    // Vec<i16> [0, 1, -1, 2, -2, 3, -3] -> 1c 00 00 01 00 ff ff 02 00 fe ff 03 00 fd ff
+    let wi: ScaleWriter = ScaleWriter.new()
+    wi.write_vec_len(7u64)?
+    wi.write_i16(0i16)
+    wi.write_i16(1i16)
+    wi.write_i16(-1i16)
+    wi.write_i16(2i16)
+    wi.write_i16(-2i16)
+    wi.write_i16(3i16)
+    wi.write_i16(-3i16)
+    assert std.bytes.eq(
+        wi.view_of(),
+        [0x1Cu8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0xFFu8, 0xFFu8, 0x02u8, 0x00u8, 0xFEu8, 0xFFu8, 0x03u8, 0x00u8, 0xFDu8, 0xFFu8],
+    )
+}
+
+test "upstream_multiscript_utf8_strings_vector" {
+    // Upstream parity-scale-codec `vec_of_string_encoded_as_expected`
+    let w: ScaleWriter = ScaleWriter.new()
+    w.write_vec_len(4u64)?
+    w.write_str("Hamlet")?
+    w.write_str("Война и мир")?
+    w.write_str("三国演义")?
+    w.write_str("أَلْف لَيْلَة وَلَيْلَة\u{200e}")?
+
+    let expected: [u8; 90] = [
+        0x10u8, 0x18u8, 0x48u8, 0x61u8, 0x6Du8, 0x6Cu8, 0x65u8, 0x74u8,
+        0x50u8, 0xD0u8, 0x92u8, 0xD0u8, 0xBEu8, 0xD0u8, 0xB9u8, 0xD0u8, 0xBDu8, 0xD0u8, 0xB0u8,
+        0x20u8, 0xD0u8, 0xB8u8, 0x20u8, 0xD0u8, 0xBCu8, 0xD0u8, 0xB8u8, 0xD1u8, 0x80u8,
+        0x30u8, 0xE4u8, 0xB8u8, 0x89u8, 0xE5u8, 0x9Bu8, 0xBDu8, 0xE6u8, 0xBCu8, 0x94u8, 0xE4u8, 0xB9u8, 0x89u8,
+        0xBCu8, 0xD8u8, 0xA3u8, 0xD9u8, 0x8Eu8, 0xD9u8, 0x84u8, 0xD9u8, 0x92u8,
+        0xD9u8, 0x81u8, 0x20u8, 0xD9u8, 0x84u8, 0xD9u8, 0x8Eu8, 0xD9u8, 0x8Au8, 0xD9u8, 0x92u8,
+        0xD9u8, 0x84u8, 0xD9u8, 0x8Eu8, 0xD8u8, 0xA9u8, 0x20u8, 0xD9u8, 0x88u8, 0xD9u8, 0x8Eu8,
+        0xD9u8, 0x84u8, 0xD9u8, 0x8Eu8, 0xD9u8, 0x8Au8, 0xD9u8, 0x92u8,
+        0xD9u8, 0x84u8, 0xD9u8, 0x8Eu8, 0xD8u8, 0xA9u8, 0xE2u8, 0x80u8, 0x8Eu8,
+    ]
+    assert std.bytes.eq(w.view_of(), expected)
+
+    let r: ScaleReader = ScaleReader.new(expected)
+    assert r.read_vec_len()? == 4u64
+    assert r.read_string()? == "Hamlet"
+    assert r.read_string()? == "Война и мир"
+    assert r.read_string()? == "三国演义"
+    assert r.read_string()? == "أَلْف لَيْلَة وَلَيْلَة\u{200e}"
+    r.finish()?
+}
+
+test "str_reject_invalid_utf8_sequences" {
+    // Upstream `string_invalid_utf8`: [20, 114, 167, 10, 20, 114] (len=5, invalid byte 167)
+    let r1: ScaleReader = ScaleReader.new([20u8, 114u8, 167u8, 10u8, 20u8, 114u8])
+    let e1: Result<[u8], ScaleError> = try { r1.read_str_view()? }
+    assert e1 is .Err(.InvalidUtf8 { offset: 1u64, len: 5u64 })
+    assert r1.pos() == 0u64
+
+    // Overlong 2-byte NUL: [0x08, 0xC0, 0x80]
+    let r2: ScaleReader = ScaleReader.new([0x08u8, 0xC0u8, 0x80u8])
+    let e2: Result<str, ScaleError> = try { r2.read_string()? }
+    assert e2 is .Err(.InvalidUtf8 { .. })
+    assert r2.pos() == 0u64
+
+    // UTF-16 surrogate U+D800: [0x0C, 0xED, 0xA0, 0x80]
+    let r3: ScaleReader = ScaleReader.new([0x0Cu8, 0xEDu8, 0xA0u8, 0x80u8])
+    let e3: Result<[u8], ScaleError> = try { r3.read_str_view()? }
+    assert e3 is .Err(.InvalidUtf8 { .. })
+}
+
+test "reader_finish_decode_all_rejects_trailing_bytes" {
+    let r: ScaleReader = ScaleReader.new([0x2Au8, 0x01u8, 0x02u8])
+    assert r.read_u8()? == 0x2Au8
+    assert r.remaining() == 2u64
+    assert !r.is_empty()
+    assert r.peek_u8() == .Some(0x01u8)
+    let f: Result<(), ScaleError> = try { r.finish()? }
+    assert f is .Err(.TrailingBytes { offset: 1u64, remaining: 2u64 })
+    assert std.bytes.eq(r.remaining_slice(), [0x01u8, 0x02u8])
+}
+
+test "reader_atomic_position_on_every_error" {
+    let r: ScaleReader = ScaleReader.new([0x10u8, 0x01u8, 0x00u8])
+    assert r.read_u8()? == 0x10u8
+    // Non-canonical compact at offset 1 must leave pos at 1
+    let e1: Result<u32, ScaleError> = try { r.read_compact_u32()? }
+    assert e1 is .Err(.NonCanonicalCompact { offset: 1u64, mode: 1u8 })
+    assert r.pos() == 1u64
+    // Truncated u32 at offset 1 must leave pos at 1
+    let e2: Result<u32, ScaleError> = try { r.read_u32()? }
+    assert e2 is .Err(.UnexpectedEof { offset: 1u64, needed: 4u64, available: 2u64 })
+    assert r.pos() == 1u64
+}
+
+test "reader_fixed_bytes_and_bytes_32_roundtrip" {
+    let hash: [u8; 32] = [0x5Au8; 32]
+    let sw: SliceScaleWriter = SliceScaleWriter.new()
+    let buf: [u8; 40] = [0u8; 40]
+    sw.write_bytes_32(mut buf, hash)?
+    sw.write_fixed_bytes(mut buf, [1u8, 2u8, 3u8, 4u8])?
+    assert sw.written_len() == 36u64
+
+    let r: ScaleReader = ScaleReader.new(buf[0u64..36u64])
+    let h2: [u8; 32] = r.read_bytes_32()?
+    assert std.bytes.eq(h2, hash)
+    let f4: [u8] = r.read_fixed_bytes(4u64)?
+    assert std.bytes.eq(f4, [1u8, 2u8, 3u8, 4u8])
+    r.finish()?
+}
+
+test "reader_anti_dos_limits_max_bytes_and_max_items" {
+    let lim: ScaleLimits = ScaleLimits { max_bytes_len: 8u64, max_items: 4u64, max_depth: 8u32 }
+    // Compact len = 10 -> 10 << 2 = 40 = 0x28
+    let w: ScaleWriter = ScaleWriter.new()
+    w.write_bytes([1u8; 10])?
+    let r: ScaleReader = ScaleReader.with_limits(w.view_of(), lim)
+    let e_bytes: Result<[u8], ScaleError> = try { r.read_bytes_view()? }
+    assert e_bytes is .Err(.LengthLimitExceeded { offset: 0u64, length: 10u64, limit: 8u64 })
+    assert r.pos() == 0u64
+
+    let e_items: Result<u64, ScaleError> = try { r.read_vec_len()? }
+    assert e_items is .Err(.ItemLimitExceeded { offset: 0u64, count: 10u64, limit: 4u64 })
+    assert r.pos() == 0u64
+}
+
+test "reader_crafted_u32_max_vec_rejected_without_alloc" {
+    // Upstream `crafted_input_for_vec_u8`: Compact(u32::MAX) with no payload bytes
+    let crafted: [u8; 5] = [0x03u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let r_def: ScaleReader = ScaleReader.new(crafted)
+    let e1: Result<[u8], ScaleError> = try { r_def.read_bytes_view()? }
+    assert e1 is .Err(.LengthLimitExceeded { length: 0xFFFF_FFFFu64, .. })
+
+    let r_unlim: ScaleReader = ScaleReader.with_limits(crafted, ScaleLimits.unlimited())
+    let e2: Result<[u8], ScaleError> = try { r_unlim.read_bytes_view()? }
+    assert e2 is .Err(.UnexpectedEof { offset: 5u64, needed: 0xFFFF_FFFFu64, available: 0u64 })
+}
+
+test "substrate_signed_extrinsic_batch_all_5_variants_roundtrip" {
+    let parent: [u8; 32] = [0x11u8; 32]
+    let dest: [u8; 32] = [0x22u8; 32]
+    let ctrl: [u8; 32] = [0x33u8; 32]
+    let issuance: U128 = U128.new(0x0000_00E8_D4A5_1000u64, 0x0000_0000_0000_0005u64)
+
+    let gw: ScaleWriter = ScaleWriter.with_capacity(512u64)
+    gw.write_compact_u32(23_456_789u32)
+    gw.write_bytes_32(parent)
+    gw.write_compact_u64(1_735_650_123_456u64)
+    gw.write_compact_u128(issuance)
+    gw.write_option_bool(.Some(false))
+    gw.write_result_tag(.Ok)
+    gw.write_u64(987_654_321u64)
+    gw.write_str("polkadot-1003000")?
+    gw.write_vec_len(5u64)?
+    // Variant 0: BalancesTransfer
+    gw.write_enum_tag(0u8)
+    gw.write_bytes_32(dest)
+    gw.write_compact_u128(U128.from_u64(10_000_000_000u64))
+    gw.write_bool(true)
+    // Variant 1: StakingBond
+    gw.write_enum_tag(1u8)
+    gw.write_bytes_32(ctrl)
+    gw.write_compact_u128(U128.new(0u64, 1u64))
+    gw.write_u8(2u8)
+    // Variant 2: UtilityBatch
+    gw.write_enum_tag(2u8)
+    gw.write_vec_len(3u64)?
+    gw.write_u32(100u32)
+    gw.write_u32(200u32)
+    gw.write_u32(300u32)
+    gw.write_bytes([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])?
+    // Variant 3: SystemRemark
+    gw.write_enum_tag(3u8)
+    gw.write_str("Referendum #42 — aprovado ✓")?
+    gw.write_option_bool(.Some(true))
+    // Variant 4: GovernanceVote
+    gw.write_enum_tag(4u8)
+    gw.write_compact_u32(1234u32)
+    gw.write_bool(true)
+    gw.write_u8(4u8)
+    gw.write_compact_u128(U128.max())
+
+    let wire: Vec<u8> = gw.into_vec()
+    let r: ScaleReader = ScaleReader.new(wire.view_of())
+    let out: [u8; 512] = [0u8; 512]
+    let sw: SliceScaleWriter = SliceScaleWriter.new()
+
+    sw.write_compact_u32(mut out, r.read_compact_u32()?)?
+    sw.write_bytes_32(mut out, r.read_bytes_32()?)?
+    sw.write_compact_u64(mut out, r.read_compact_u64()?)?
+    sw.write_compact_u128(mut out, r.read_compact_u128()?)?
+    sw.write_option_bool(mut out, r.read_option_bool()?)?
+    let rt: ResultTag = r.read_result_tag()?
+    sw.write_result_tag(mut out, rt)?
+    if rt is .Ok {
+        sw.write_u64(mut out, r.read_u64()?)?
+    } else {
+        sw.write_u16(mut out, r.read_u16()?)?
+    }
+    sw.write_str_bytes(mut out, r.read_str_view()?)?
+    let ncalls: u64 = r.read_vec_len()?
+    assert ncalls == 5u64
+    sw.write_vec_len(mut out, ncalls)?
+    let ci: u64 = 0u64
+    while ci < ncalls {
+        let tag: u8 = r.read_enum_tag()?
+        sw.write_enum_tag(mut out, tag)?
+        if tag == 0u8 {
+            sw.write_bytes_32(mut out, r.read_bytes_32()?)?
+            sw.write_compact_u128(mut out, r.read_compact_u128()?)?
+            sw.write_bool(mut out, r.read_bool()?)?
+        } else if tag == 1u8 {
+            sw.write_bytes_32(mut out, r.read_bytes_32()?)?
+            sw.write_compact_u128(mut out, r.read_compact_u128()?)?
+            sw.write_u8(mut out, r.read_u8()?)?
+        } else if tag == 2u8 {
+            let nt: u64 = r.read_vec_len()?
+            sw.write_vec_len(mut out, nt)?
+            let ti: u64 = 0u64
+            while ti < nt {
+                sw.write_u32(mut out, r.read_u32()?)?
+                ti += 1u64
+            }
+            sw.write_bytes(mut out, r.read_bytes_view()?)?
+        } else if tag == 3u8 {
+            sw.write_str_bytes(mut out, r.read_str_view()?)?
+            sw.write_option_bool(mut out, r.read_option_bool()?)?
+        } else {
+            sw.write_compact_u32(mut out, r.read_compact_u32()?)?
+            sw.write_bool(mut out, r.read_bool()?)?
+            sw.write_u8(mut out, r.read_u8()?)?
+            sw.write_compact_u128(mut out, r.read_compact_u128()?)?
+        }
+        ci += 1u64
+    }
+    r.finish()?
+    assert sw.written_len() == wire.len()
+    assert std.bytes.eq(out[0u64..sw.written_len()], wire.view_of())
+}
+
+test "dynamic_primitives_and_compacts_roundtrip" {
+    let schema: ScaleType = .Tuple {
+        elems: [
+            .Unit,
+            .Bool,
+            .U8,
+            .I16,
+            .U32,
+            .I64,
+            .U128,
+            .I128,
+            .CompactU32,
+            .CompactU64,
+            .CompactU128,
+            .Str,
+            .Bytes,
+        ],
+    }
+    validate_schema(schema, 16u32)?
+    let val: ScaleValue = .Tuple([
+        .Unit,
+        .Bool(true),
+        .U8(7u8),
+        .I16(-300i16),
+        .U32(99_999u32),
+        .I64(-8_000_000i64),
+        .U128(U128.new(11u64, 22u64)),
+        .I128(I128.from_i64(-555i64)),
+        .U32(16_384u32),
+        .U64(1_073_741_824u64),
+        .U128(U128.new(0xFFFFu64, 0x01u64)),
+        .Str("substrate-v3"),
+        .Bytes([1u8, 2u8, 3u8]),
+    ])
+    let enc: Vec<u8> = encode_value(schema, val)?
+    validate_type(schema, enc.view_of(), ScaleLimits.default())?
+    let dec: ScaleValue = decode_value(schema, enc.view_of(), ScaleLimits.default())?
+    assert dec == val
+}
+
+test "dynamic_option_bool_option_result_roundtrip" {
+    let schema: ScaleType = .Struct {
+        fields: [
+            ScaleField { name: "flag", ty: .OptionBool },
+            ScaleField { name: "opt_u32", ty: .Option { inner: std.Box.new(ScaleType.U32) } },
+            ScaleField {
+                name: "res",
+                ty: .Result { ok: std.Box.new(ScaleType.U64), err: std.Box.new(ScaleType.U16) },
+            },
+        ],
+    }
+    let v1: ScaleValue = .Struct([
+        .OptionBool(.Some(false)),
+        .Option(.Some(std.Box.new(ScaleValue.U32(77u32)))),
+        .ResultOk(std.Box.new(ScaleValue.U64(999u64))),
+    ])
+    let b1: Vec<u8> = encode_value(schema, v1)?
+    assert decode_value(schema, b1.view_of(), ScaleLimits.default())? == v1
+
+    let v2: ScaleValue = .Struct([
+        .OptionBool(.None),
+        .Option(.None),
+        .ResultErr(std.Box.new(ScaleValue.U16(404u16))),
+    ])
+    let b2: Vec<u8> = encode_value(schema, v2)?
+    assert decode_value(schema, b2.view_of(), ScaleLimits.default())? == v2
+}
+
+test "dynamic_struct_and_custom_index_enum_upstream_vector" {
+    // Matches upstream `tests/mod.rs` `EnumType`:
+    // #[codec(index = 15)] A => [0x0f]
+    // B(u32, u64) at index 1 => [0x01, 0x01, 0,0,0, 0x02, 0,0,0,0,0,0,0]
+    // C { a: u32, b: u64 } at index 2 => [0x02, 0x01, 0,0,0, 0x02, 0,0,0,0,0,0,0]
+    let enum_ty: ScaleType = .Variant {
+        variants: [
+            ScaleVariant { name: "A", index: 15u8, fields: [] },
+            ScaleVariant {
+                name: "B",
+                index: 1u8,
+                fields: [
+                    ScaleField { name: "0", ty: .U32 },
+                    ScaleField { name: "1", ty: .U64 },
+                ],
+            },
+            ScaleVariant {
+                name: "C",
+                index: 2u8,
+                fields: [
+                    ScaleField { name: "a", ty: .U32 },
+                    ScaleField { name: "b", ty: .U64 },
+                ],
+            },
+        ],
+    }
+    validate_schema(enum_ty, 16u32)?
+
+    let va: ScaleValue = .Variant { index: 15u8, fields: [] }
+    let ba: Vec<u8> = encode_value(enum_ty, va)?
+    assert std.bytes.eq(ba.view_of(), [0x0Fu8])
+    assert decode_value(enum_ty, ba.view_of(), ScaleLimits.default())? == va
+
+    let vb: ScaleValue = .Variant { index: 1u8, fields: [.U32(1u32), .U64(2u64)] }
+    let bb: Vec<u8> = encode_value(enum_ty, vb)?
+    assert std.bytes.eq(bb.view_of(), [0x01u8, 0x01u8, 0u8, 0u8, 0u8, 0x02u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    assert decode_value(enum_ty, bb.view_of(), ScaleLimits.default())? == vb
+
+    // Unknown index 0 must fail `.InvalidEnumVariant`
+    let e0: Result<ScaleValue, ScaleError> = try { decode_value(enum_ty, [0x00u8], ScaleLimits.default())? }
+    assert e0 is .Err(.InvalidEnumVariant { offset: 0u64, raw: 0u8 })
+}
+
+test "dynamic_fixed_bytes_array_sequence_tuple_roundtrip" {
+    let schema: ScaleType = .Struct {
+        fields: [
+            ScaleField { name: "hash4", ty: .FixedBytes { len: 4u64 } },
+            ScaleField { name: "arr3", ty: .Array { len: 3u64, elem: std.Box.new(ScaleType.U16) } },
+            ScaleField { name: "seq", ty: .Sequence { elem: std.Box.new(ScaleType.CompactU32) } },
+        ],
+    }
+    let val: ScaleValue = .Struct([
+        .Bytes([0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]),
+        .Sequence([.U16(10u16), .U16(20u16), .U16(30u16)]),
+        .Sequence([.U32(0u32), .U32(64u32), .U32(16_384u32)]),
+    ])
+    let wire: Vec<u8> = encode_value(schema, val)?
+    // 4B fixed + 6B array + 1B seq len + (1 + 2 + 4)B compact = 18B
+    assert wire.len() == 18u64
+    assert decode_value(schema, wire.view_of(), ScaleLimits.default())? == val
+}
+
+test "dynamic_validate_schema_duplicate_variant_and_depth_limit" {
+    let dup: ScaleType = .Variant {
+        variants: [
+            ScaleVariant { name: "X", index: 3u8, fields: [] },
+            ScaleVariant { name: "Y", index: 3u8, fields: [] },
+        ],
+    }
+    let e_dup: Result<(), ScaleError> = try { validate_schema(dup, 16u32)? }
+    assert e_dup is .Err(.InvalidSchema { detail: 3u32 })
+
+    // Nested Option<Option<Option<u8>>> with max_depth = 2 fails
+    let deep: ScaleType = .Option {
+        inner: std.Box.new(ScaleType.Option {
+            inner: std.Box.new(ScaleType.Option {
+                inner: std.Box.new(ScaleType.U8),
+            }),
+        }),
+    }
+    let e_schema: Result<(), ScaleError> = try { validate_schema(deep, 2u32)? }
+    assert e_schema is .Err(.DepthLimitExceeded { depth: 3u32, limit: 2u32, .. })
+
+    let lim2: ScaleLimits = ScaleLimits { max_bytes_len: 1024u64, max_items: 64u64, max_depth: 2u32 }
+    let e_dec: Result<(), ScaleError> = try { validate_type(deep, [1u8, 1u8, 1u8, 42u8], lim2)? }
+    assert e_dec is .Err(.DepthLimitExceeded { depth: 3u32, limit: 2u32, .. })
+}
+
+test "dynamic_schema_mismatch_and_invalid_variant_errors" {
+    let e1: Result<Vec<u8>, ScaleError> = try { encode_value(.U32, .Bool(true))? }
+    assert e1 is .Err(.SchemaMismatch { expected_kind: 7u8, actual_kind: 1u8 })
+
+    let e2: Result<Vec<u8>, ScaleError> = try { encode_value(.FixedBytes { len: 4u64 }, .Bytes([1u8, 2u8]))? }
+    assert e2 is .Err(.SchemaMismatch { expected_kind: 18u8, actual_kind: 16u8 })
+
+    let enum_ty: ScaleType = .Variant {
+        variants: [ScaleVariant { name: "Only", index: 7u8, fields: [] }],
+    }
+    let e3: Result<Vec<u8>, ScaleError> = try {
+        encode_value(enum_ty, .Variant { index: 9u8, fields: [] })?
+    }
+    assert e3 is .Err(.InvalidEnumVariant { raw: 9u8, .. })
+}

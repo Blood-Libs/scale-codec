@@ -1,0 +1,30 @@
+/// Pure Blood Polkadot / Substrate SCALE v3 (Simple Concatenating Aggregated Little Endians)
+/// binary wire protocol codec:
+/// - 128-bit Integers & SCALE Compact Codec (`compact.blood`, `@derive(Copy)` zero-alloc):
+///   `U128` / `I128` (`{ lo: u64, hi: u64 }`) with LE byte conversion and `leading_zeros`,
+///   exact length helpers `compact_len_u{8,16,32,64,128}`, zero-alloc slice encoders
+///   `encode_compact_u{8,16,32,64,128}_into`, and strict decoders `decode_compact_u{8,16,32,64,128}`
+///   across all 4 SCALE Compact modes (`0b00` 1B, `0b01` 2B, `0b10` 4B, `0b11` big-int) with
+///   unconditional rejection of non-canonical / non-minimal encodings and target-width overflow.
+/// - Zero-Copy `ScaleReader` (`reader.blood`, `@derive(Copy)` zero-alloc over `[u8]`):
+///   Strict `bool` (`0`/`1`), SCALE 1-byte `Option<bool>` (`0=None, 1=Some(true), 2=Some(false)`),
+///   `Option<T>` tag (`0`/`1`), `Result<T, E>` tag (`0=Ok, 1=Err`), `enum` discriminant tag,
+///   all LE primitives (`u8..u128`, `i8..i128`, `f32`, `f64`), compact integers, fixed-size byte
+///   slices (`read_fixed_bytes`, `read_bytes_32`), anti-DoS bounded zero-copy `read_bytes_view`
+///   and SIMD UTF-8 validated `read_str_view` (`std.bytes.is_valid_utf8`), owned `read_bytes_vec`
+///   / `read_string`, and strict `finish()` (0 trailing bytes, matching `DecodeAll::decode_all`).
+/// - Canonical Wire Writers (`writer.blood`):
+///   Zero-alloc `SliceScaleWriter` (`mut [u8]`) and growable `ScaleWriter` (`std.bytes.Bytes`)
+///   covering all SCALE primitives, compact integers, `Option<bool>`, `Option`, `Result`,
+///   enum tags, fixed byte arrays, length-prefixed bytes, and UTF-8 strings.
+/// - Dynamic Schema Codec (`dynamic.blood`):
+///   Runtime `ScaleType` / `ScaleValue` inspection, zero-alloc schema validation (`validate_type`),
+///   decoding, and encoding for Substrate `RuntimeMetadata`-style dynamic definitions.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "scale_codec"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,802 @@
+/// Zero-allocation 128-bit integer types (`U128`, `I128`) and Polkadot / Substrate
+/// SCALE v3 Compact Integer codec (`compact_len_*`, `encode_compact_*_into`,
+/// `decode_compact_*`) across all 4 encoding modes with strict canonicality checks.
+namespace scale_codec
+
+// ---------------------------------------------------------------------------
+// 128-bit Unsigned & Signed Value Types (`@derive(Copy, Eq, Show)`)
+// ---------------------------------------------------------------------------
+
+/// 128-bit unsigned integer represented as two little-endian 64-bit limbs
+/// (`value = hi * 2^64 + lo`).
+@derive(Copy, Eq, Show)
+pub struct U128 {
+    /// Low 64 bits (`bits 0..63`).
+    pub lo: u64,
+    /// High 64 bits (`bits 64..127`).
+    pub hi: u64,
+}
+
+/// Zero constant (`0`).
+pub const U128_ZERO: U128 = U128 { lo: 0u64, hi: 0u64 }
+
+/// Unit constant (`1`).
+pub const U128_ONE: U128 = U128 { lo: 1u64, hi: 0u64 }
+
+/// Maximum 128-bit unsigned value (`2^128 - 1`).
+pub const U128_MAX: U128 = U128 { lo: 0xFFFF_FFFF_FFFF_FFFFu64, hi: 0xFFFF_FFFF_FFFF_FFFFu64 }
+
+/// Construct a `U128` from low and high 64-bit limbs.
+@inline(always)
+pub fn U128.new(lo: u64, hi: u64) -> U128 {
+    U128 { lo, hi }
+}
+
+/// Construct `U128` zero (`0`).
+@inline(always)
+pub fn U128.zero() -> U128 {
+    U128_ZERO
+}
+
+/// Construct `U128` maximum (`2^128 - 1`).
+@inline(always)
+pub fn U128.max() -> U128 {
+    U128_MAX
+}
+
+/// Construct a `U128` from a `u64` (zero-extending `hi` to `0`).
+@inline(always)
+pub fn U128.from_u64(v: u64) -> U128 {
+    U128 { lo: v, hi: 0u64 }
+}
+
+/// Construct a `U128` from a `u32` (zero-extending to 128 bits).
+@inline(always)
+pub fn U128.from_u32(v: u32) -> U128 {
+    U128 { lo: v.to_u64(), hi: 0u64 }
+}
+
+/// True iff `v == 0`.
+@inline(always)
+pub fn U128.is_zero(v: U128) -> bool {
+    v.lo == 0u64 && v.hi == 0u64
+}
+
+/// True iff `v <= u64::MAX`.
+@inline(always)
+pub fn U128.fits_u64(v: U128) -> bool {
+    v.hi == 0u64
+}
+
+/// True iff `v <= u32::MAX`.
+@inline(always)
+pub fn U128.fits_u32(v: U128) -> bool {
+    v.hi == 0u64 && v.lo <= 0xFFFF_FFFFu64
+}
+
+/// Narrow `U128` to `u64`, returning `.None` if `hi != 0`.
+@inline(always)
+pub fn U128.to_u64_checked(v: U128) -> Option<u64> {
+    if v.hi == 0u64 { .Some(v.lo) } else { .None }
+}
+
+/// Count leading zero bits in `v` (`0..=128`; returns `128` when `v == 0`).
+@inline(always)
+pub fn U128.leading_zeros(v: U128) -> u32 {
+    if v.hi != 0u64 {
+        v.hi.leading_zeros().to_u32()
+    } else {
+        64u32 + v.lo.leading_zeros().to_u32()
+    }
+}
+
+/// Unsigned ordering comparison between two `U128` values.
+@inline(always)
+pub fn U128.cmp_val(a: U128, b: U128) -> Ordering {
+    if a.hi < b.hi {
+        .Less
+    } else if a.hi > b.hi {
+        .Greater
+    } else if a.lo < b.lo {
+        .Less
+    } else if a.lo > b.lo {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Decode a `U128` from 16 little-endian bytes.
+@inline(always)
+pub fn U128.from_le_bytes(b: [u8; 16]) -> U128 {
+    U128 {
+        lo: std.bytes.load_u64_le(b, 0u64),
+        hi: std.bytes.load_u64_le(b, 8u64),
+    }
+}
+
+/// Encode a `U128` into 16 little-endian bytes.
+@inline(always)
+pub fn U128.to_le_bytes(v: U128) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut out, 0u64, v.lo)
+    std.bytes.store_u64_le_slice(mut out, 8u64, v.hi)
+    out
+}
+
+/// Decode a `U128` from the first 16 little-endian bytes of `src`.
+@inline
+pub fn U128.from_le_slice(src: [u8]) -> U128 fails { ScaleError } {
+    if src.len() < 16u64 {
+        fail .UnexpectedEof { offset: 0u64, needed: 16u64, available: src.len() }
+    }
+    U128 {
+        lo: std.bytes.load_u64_le(src, 0u64),
+        hi: std.bytes.load_u64_le(src, 8u64),
+    }
+}
+
+/// Write a `U128` in 16 little-endian bytes into `dst[0..16]`.
+@inline
+pub fn U128.write_le_slice(v: U128, mut dst: [u8]) fails { ScaleError } {
+    if dst.len() < 16u64 {
+        fail .BufferTooSmall { needed: 16u64, available: dst.len() }
+    }
+    std.bytes.store_u64_le_slice(mut dst, 0u64, v.lo)
+    std.bytes.store_u64_le_slice(mut dst, 8u64, v.hi)
+}
+
+/// 128-bit two's-complement signed integer stored as low and high 64-bit limbs.
+@derive(Copy, Eq, Show)
+pub struct I128 {
+    /// Low 64 bits of the two's-complement representation.
+    pub lo: u64,
+    /// High 64 bits (bit 63 is the sign bit).
+    pub hi: u64,
+}
+
+/// Zero constant (`0`).
+pub const I128_ZERO: I128 = I128 { lo: 0u64, hi: 0u64 }
+
+/// Minimum 128-bit signed value (`-2^127`).
+pub const I128_MIN: I128 = I128 { lo: 0u64, hi: 0x8000_0000_0000_0000u64 }
+
+/// Maximum 128-bit signed value (`2^127 - 1`).
+pub const I128_MAX: I128 = I128 { lo: 0xFFFF_FFFF_FFFF_FFFFu64, hi: 0x7FFF_FFFF_FFFF_FFFFu64 }
+
+/// Construct an `I128` from raw low and high two's-complement 64-bit limbs.
+@inline(always)
+pub fn I128.new(lo: u64, hi: u64) -> I128 {
+    I128 { lo, hi }
+}
+
+/// Construct `I128` zero (`0`).
+@inline(always)
+pub fn I128.zero() -> I128 {
+    I128_ZERO
+}
+
+/// Construct `I128` from an `i64` with two's-complement sign extension.
+@inline(always)
+pub fn I128.from_i64(v: i64) -> I128 {
+    let hi: u64 = if v < 0i64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0u64 }
+    I128 { lo: v.to_u64(), hi }
+}
+
+/// True iff the two's-complement sign bit (bit 127) is set.
+@inline(always)
+pub fn I128.is_negative(v: I128) -> bool {
+    (v.hi & 0x8000_0000_0000_0000u64) != 0u64
+}
+
+/// Reinterpret `I128` raw two's-complement bits as `U128`.
+@inline(always)
+pub fn I128.to_u128_bits(v: I128) -> U128 {
+    U128 { lo: v.lo, hi: v.hi }
+}
+
+/// Reinterpret `U128` raw bits as two's-complement `I128`.
+@inline(always)
+pub fn I128.from_u128_bits(u: U128) -> I128 {
+    I128 { lo: u.lo, hi: u.hi }
+}
+
+/// Decode an `I128` from 16 little-endian bytes.
+@inline(always)
+pub fn I128.from_le_bytes(b: [u8; 16]) -> I128 {
+    I128 {
+        lo: std.bytes.load_u64_le(b, 0u64),
+        hi: std.bytes.load_u64_le(b, 8u64),
+    }
+}
+
+/// Encode an `I128` into 16 little-endian bytes.
+@inline(always)
+pub fn I128.to_le_bytes(v: I128) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut out, 0u64, v.lo)
+    std.bytes.store_u64_le_slice(mut out, 8u64, v.hi)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Decoded Compact Result Structs (`@derive(Copy, Eq, Show)`)
+// ---------------------------------------------------------------------------
+
+/// Decoded `Compact<u8>` value paired with exact wire bytes consumed (`1` or `2`).
+@derive(Copy, Eq, Show)
+pub struct CompactU8Decoded {
+    pub value: u8,
+    pub consumed: u64,
+}
+
+/// Decoded `Compact<u16>` value paired with exact wire bytes consumed (`1`, `2`, or `4`).
+@derive(Copy, Eq, Show)
+pub struct CompactU16Decoded {
+    pub value: u16,
+    pub consumed: u64,
+}
+
+/// Decoded `Compact<u32>` value paired with exact wire bytes consumed (`1`, `2`, `4`, or `5`).
+@derive(Copy, Eq, Show)
+pub struct CompactU32Decoded {
+    pub value: u32,
+    pub consumed: u64,
+}
+
+/// Decoded `Compact<u64>` value paired with exact wire bytes consumed (`1`, `2`, `4`, or `5..=9`).
+@derive(Copy, Eq, Show)
+pub struct CompactU64Decoded {
+    pub value: u64,
+    pub consumed: u64,
+}
+
+/// Decoded `Compact<u128>` value paired with exact wire bytes consumed (`1`, `2`, `4`, or `5..=17`).
+@derive(Copy, Eq, Show)
+pub struct CompactU128Decoded {
+    pub value: U128,
+    pub consumed: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Exact SCALE Compact Encoded Byte Lengths
+// ---------------------------------------------------------------------------
+
+/// Return the exact canonical SCALE compact byte length (`1` or `2`) for `v: u8`.
+@inline(always)
+pub fn compact_len_u8(v: u8) -> u64 {
+    if v <= 63u8 { 1u64 } else { 2u64 }
+}
+
+/// Return the exact canonical SCALE compact byte length (`1`, `2`, or `4`) for `v: u16`.
+@inline(always)
+pub fn compact_len_u16(v: u16) -> u64 {
+    if v <= 63u16 {
+        1u64
+    } else if v <= 16_383u16 {
+        2u64
+    } else {
+        4u64
+    }
+}
+
+/// Return the exact canonical SCALE compact byte length (`1`, `2`, `4`, or `5`) for `v: u32`.
+@inline(always)
+pub fn compact_len_u32(v: u32) -> u64 {
+    if v <= 63u32 {
+        1u64
+    } else if v <= 16_383u32 {
+        2u64
+    } else if v <= 1_073_741_823u32 {
+        4u64
+    } else {
+        5u64
+    }
+}
+
+/// Return the exact canonical SCALE compact byte length (`1`, `2`, `4`, or `5..=9`) for `v: u64`.
+@inline(always)
+pub fn compact_len_u64(v: u64) -> u64 {
+    if v <= COMPACT_SINGLE_MAX {
+        1u64
+    } else if v <= COMPACT_TWO_MAX {
+        2u64
+    } else if v <= COMPACT_FOUR_MAX {
+        4u64
+    } else {
+        (8u64 - (v.leading_zeros() / 8u64)) + 1u64
+    }
+}
+
+/// Return the exact canonical SCALE compact byte length (`1`, `2`, `4`, or `5..=17`) for `v: U128`.
+@inline(always)
+pub fn compact_len_u128(v: U128) -> u64 {
+    if v.hi == 0u64 {
+        compact_len_u64(v.lo)
+    } else {
+        let hi_bytes: u64 = 8u64 - (v.hi.leading_zeros() / 8u64)
+        9u64 + hi_bytes
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation SCALE Compact Slice Encoders
+// ---------------------------------------------------------------------------
+
+/// Encode `v: u8` in canonical SCALE compact format into `out`, returning bytes written (`1` or `2`).
+@inline
+pub fn encode_compact_u8_into(v: u8, mut out: [u8]) -> u64 fails { ScaleError } {
+    if v <= 63u8 {
+        if out.len() < 1u64 {
+            fail .BufferTooSmall { needed: 1u64, available: out.len() }
+        }
+        out[0u64] = v << 2u8
+        1u64
+    } else {
+        if out.len() < 2u64 {
+            fail .BufferTooSmall { needed: 2u64, available: out.len() }
+        }
+        let enc: u16 = (v.to_u16() << 2u16) | 0x01u16
+        std.bytes.store_u16_le_slice(mut out, 0u64, enc)
+        2u64
+    }
+}
+
+/// Encode `v: u16` in canonical SCALE compact format into `out`, returning bytes written (`1`, `2`, or `4`).
+@inline
+pub fn encode_compact_u16_into(v: u16, mut out: [u8]) -> u64 fails { ScaleError } {
+    if v <= 63u16 {
+        if out.len() < 1u64 {
+            fail .BufferTooSmall { needed: 1u64, available: out.len() }
+        }
+        out[0u64] = (v.to_u8()) << 2u8
+        1u64
+    } else if v <= 16_383u16 {
+        if out.len() < 2u64 {
+            fail .BufferTooSmall { needed: 2u64, available: out.len() }
+        }
+        let enc: u16 = (v << 2u16) | 0x01u16
+        std.bytes.store_u16_le_slice(mut out, 0u64, enc)
+        2u64
+    } else {
+        if out.len() < 4u64 {
+            fail .BufferTooSmall { needed: 4u64, available: out.len() }
+        }
+        let enc: u32 = (v.to_u32() << 2u32) | 0x02u32
+        std.bytes.store_u32_le_slice(mut out, 0u64, enc)
+        4u64
+    }
+}
+
+/// Encode `v: u32` in canonical SCALE compact format into `out`, returning bytes written (`1`, `2`, `4`, or `5`).
+@inline
+pub fn encode_compact_u32_into(v: u32, mut out: [u8]) -> u64 fails { ScaleError } {
+    if v <= 63u32 {
+        if out.len() < 1u64 {
+            fail .BufferTooSmall { needed: 1u64, available: out.len() }
+        }
+        out[0u64] = v.to_u8() << 2u8
+        1u64
+    } else if v <= 16_383u32 {
+        if out.len() < 2u64 {
+            fail .BufferTooSmall { needed: 2u64, available: out.len() }
+        }
+        let enc: u16 = (v.to_u16() << 2u16) | 0x01u16
+        std.bytes.store_u16_le_slice(mut out, 0u64, enc)
+        2u64
+    } else if v <= 1_073_741_823u32 {
+        if out.len() < 4u64 {
+            fail .BufferTooSmall { needed: 4u64, available: out.len() }
+        }
+        let enc: u32 = (v << 2u32) | 0x02u32
+        std.bytes.store_u32_le_slice(mut out, 0u64, enc)
+        4u64
+    } else {
+        if out.len() < 5u64 {
+            fail .BufferTooSmall { needed: 5u64, available: out.len() }
+        }
+        out[0u64] = COMPACT_MODE_BIG
+        std.bytes.store_u32_le_slice(mut out, 1u64, v)
+        5u64
+    }
+}
+
+/// Encode `v: u64` in canonical SCALE compact format into `out`, returning bytes written (`1`..`9`).
+@inline
+pub fn encode_compact_u64_into(v: u64, mut out: [u8]) -> u64 fails { ScaleError } {
+    if v <= COMPACT_SINGLE_MAX {
+        if out.len() < 1u64 {
+            fail .BufferTooSmall { needed: 1u64, available: out.len() }
+        }
+        out[0u64] = v.to_u8() << 2u8
+        1u64
+    } else if v <= COMPACT_TWO_MAX {
+        if out.len() < 2u64 {
+            fail .BufferTooSmall { needed: 2u64, available: out.len() }
+        }
+        let enc: u16 = (v.to_u16() << 2u16) | 0x01u16
+        std.bytes.store_u16_le_slice(mut out, 0u64, enc)
+        2u64
+    } else if v <= COMPACT_FOUR_MAX {
+        if out.len() < 4u64 {
+            fail .BufferTooSmall { needed: 4u64, available: out.len() }
+        }
+        let enc: u32 = (v.to_u32() << 2u32) | 0x02u32
+        std.bytes.store_u32_le_slice(mut out, 0u64, enc)
+        4u64
+    } else {
+        let bytes_needed: u64 = 8u64 - (v.leading_zeros() / 8u64)
+        let total: u64 = bytes_needed + 1u64
+        if out.len() < total {
+            fail .BufferTooSmall { needed: total, available: out.len() }
+        }
+        out[0u64] = COMPACT_MODE_BIG | (((bytes_needed - 4u64).to_u8()) << 2u8)
+        if bytes_needed == 4u64 {
+            std.bytes.store_u32_le_slice(mut out, 1u64, v.to_u32())
+        } else if bytes_needed == 8u64 {
+            std.bytes.store_u64_le_slice(mut out, 1u64, v)
+        } else {
+            let rem: u64 = v
+            let i: u64 = 0u64
+            while i < bytes_needed {
+                out[1u64 + i] = (rem & 0xFFu64).to_u8()
+                rem = rem >> 8u64
+                i += 1u64
+            }
+        }
+        total
+    }
+}
+
+/// Encode `v: U128` in canonical SCALE compact format into `out`, returning bytes written (`1`..`17`).
+@inline
+pub fn encode_compact_u128_into(v: U128, mut out: [u8]) -> u64 fails { ScaleError } {
+    if v.hi == 0u64 {
+        return encode_compact_u64_into(v.lo, mut out)?
+    }
+    let hi_bytes: u64 = 8u64 - (v.hi.leading_zeros() / 8u64)
+    let bytes_needed: u64 = 8u64 + hi_bytes
+    let total: u64 = bytes_needed + 1u64
+    if out.len() < total {
+        fail .BufferTooSmall { needed: total, available: out.len() }
+    }
+    out[0u64] = COMPACT_MODE_BIG | (((bytes_needed - 4u64).to_u8()) << 2u8)
+    std.bytes.store_u64_le_slice(mut out, 1u64, v.lo)
+    if hi_bytes == 8u64 {
+        std.bytes.store_u64_le_slice(mut out, 9u64, v.hi)
+    } else {
+        let rem: u64 = v.hi
+        let i: u64 = 0u64
+        while i < hi_bytes {
+            out[9u64 + i] = (rem & 0xFFu64).to_u8()
+            rem = rem >> 8u64
+            i += 1u64
+        }
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Strict SCALE Compact Decoders (Offset-Aware & Slice-Head)
+// ---------------------------------------------------------------------------
+
+/// Decode canonical `Compact<u8>` starting at byte offset `off` in `src`.
+@inline
+pub fn decode_compact_u8_at(src: [u8], off: u64) -> CompactU8Decoded fails { ScaleError } {
+    if off >= src.len() {
+        fail .UnexpectedEof { offset: off, needed: 1u64, available: 0u64 }
+    }
+    let avail: u64 = src.len() - off
+    let prefix: u8 = src[off]
+    let mode: u8 = prefix & COMPACT_MODE_MASK
+    if mode == COMPACT_MODE_SINGLE {
+        CompactU8Decoded { value: prefix >> 2u8, consumed: 1u64 }
+    } else if mode == COMPACT_MODE_TWO {
+        if avail < 2u64 {
+            fail .UnexpectedEof { offset: off, needed: 2u64, available: avail }
+        }
+        let val: u16 = std.bytes.load_u16_le(src, off) >> 2u16
+        if val <= 63u16 {
+            fail .NonCanonicalCompact { offset: off, mode: 1u8 }
+        }
+        if val > 255u16 {
+            fail .CompactOverflow { offset: off, byte_len: 2u8, target_bits: 8u8 }
+        }
+        CompactU8Decoded { value: val.to_u8(), consumed: 2u64 }
+    } else {
+        let blen: u8 = if mode == COMPACT_MODE_FOUR { 4u8 } else { (prefix >> 2u8) + 4u8 }
+        fail .CompactOverflow { offset: off, byte_len: blen, target_bits: 8u8 }
+    }
+}
+
+/// Decode canonical `Compact<u8>` from the start of `src`.
+@inline(always)
+pub fn decode_compact_u8(src: [u8]) -> CompactU8Decoded fails { ScaleError } {
+    decode_compact_u8_at(src, 0u64)?
+}
+
+/// Decode canonical `Compact<u16>` starting at byte offset `off` in `src`.
+@inline
+pub fn decode_compact_u16_at(src: [u8], off: u64) -> CompactU16Decoded fails { ScaleError } {
+    if off >= src.len() {
+        fail .UnexpectedEof { offset: off, needed: 1u64, available: 0u64 }
+    }
+    let avail: u64 = src.len() - off
+    let prefix: u8 = src[off]
+    let mode: u8 = prefix & COMPACT_MODE_MASK
+    if mode == COMPACT_MODE_SINGLE {
+        CompactU16Decoded { value: (prefix >> 2u8).to_u16(), consumed: 1u64 }
+    } else if mode == COMPACT_MODE_TWO {
+        if avail < 2u64 {
+            fail .UnexpectedEof { offset: off, needed: 2u64, available: avail }
+        }
+        let val: u16 = std.bytes.load_u16_le(src, off) >> 2u16
+        if val <= 63u16 {
+            fail .NonCanonicalCompact { offset: off, mode: 1u8 }
+        }
+        CompactU16Decoded { value: val, consumed: 2u64 }
+    } else if mode == COMPACT_MODE_FOUR {
+        if avail < 4u64 {
+            fail .UnexpectedEof { offset: off, needed: 4u64, available: avail }
+        }
+        let val: u32 = std.bytes.load_u32_le(src, off) >> 2u32
+        if val <= 16_383u32 {
+            fail .NonCanonicalCompact { offset: off, mode: 2u8 }
+        }
+        if val > 65_535u32 {
+            fail .CompactOverflow { offset: off, byte_len: 4u8, target_bits: 16u8 }
+        }
+        CompactU16Decoded { value: val.to_u16(), consumed: 4u64 }
+    } else {
+        fail .CompactOverflow { offset: off, byte_len: (prefix >> 2u8) + 4u8, target_bits: 16u8 }
+    }
+}
+
+/// Decode canonical `Compact<u16>` from the start of `src`.
+@inline(always)
+pub fn decode_compact_u16(src: [u8]) -> CompactU16Decoded fails { ScaleError } {
+    decode_compact_u16_at(src, 0u64)?
+}
+
+/// Decode canonical `Compact<u32>` starting at byte offset `off` in `src`,
+/// rejecting non-minimal encodings and values wider than 32 bits.
+@inline
+pub fn decode_compact_u32_at(src: [u8], off: u64) -> CompactU32Decoded fails { ScaleError } {
+    if off >= src.len() {
+        fail .UnexpectedEof { offset: off, needed: 1u64, available: 0u64 }
+    }
+    let avail: u64 = src.len() - off
+    let prefix: u8 = src[off]
+    let mode: u8 = prefix & COMPACT_MODE_MASK
+    if mode == COMPACT_MODE_SINGLE {
+        CompactU32Decoded { value: (prefix >> 2u8).to_u32(), consumed: 1u64 }
+    } else if mode == COMPACT_MODE_TWO {
+        if avail < 2u64 {
+            fail .UnexpectedEof { offset: off, needed: 2u64, available: avail }
+        }
+        let val: u16 = std.bytes.load_u16_le(src, off) >> 2u16
+        if val <= 63u16 {
+            fail .NonCanonicalCompact { offset: off, mode: 1u8 }
+        }
+        CompactU32Decoded { value: val.to_u32(), consumed: 2u64 }
+    } else if mode == COMPACT_MODE_FOUR {
+        if avail < 4u64 {
+            fail .UnexpectedEof { offset: off, needed: 4u64, available: avail }
+        }
+        let val: u32 = std.bytes.load_u32_le(src, off) >> 2u32
+        if val <= 16_383u32 {
+            fail .NonCanonicalCompact { offset: off, mode: 2u8 }
+        }
+        CompactU32Decoded { value: val, consumed: 4u64 }
+    } else {
+        let extra: u8 = prefix >> 2u8
+        if extra != 0u8 {
+            fail .CompactOverflow { offset: off, byte_len: extra + 4u8, target_bits: 32u8 }
+        }
+        if avail < 5u64 {
+            fail .UnexpectedEof { offset: off, needed: 5u64, available: avail }
+        }
+        let val: u32 = std.bytes.load_u32_le(src, off + 1u64)
+        if val <= 1_073_741_823u32 {
+            fail .NonCanonicalCompact { offset: off, mode: 3u8 }
+        }
+        CompactU32Decoded { value: val, consumed: 5u64 }
+    }
+}
+
+/// Decode canonical `Compact<u32>` from the start of `src`.
+@inline(always)
+pub fn decode_compact_u32(src: [u8]) -> CompactU32Decoded fails { ScaleError } {
+    decode_compact_u32_at(src, 0u64)?
+}
+
+/// Decode canonical `Compact<u64>` starting at byte offset `off` in `src`,
+/// rejecting non-minimal encodings, leading-zero big-int MSBs, and values > 64 bits.
+@inline
+pub fn decode_compact_u64_at(src: [u8], off: u64) -> CompactU64Decoded fails { ScaleError } {
+    if off >= src.len() {
+        fail .UnexpectedEof { offset: off, needed: 1u64, available: 0u64 }
+    }
+    let avail: u64 = src.len() - off
+    let prefix: u8 = src[off]
+    let mode: u8 = prefix & COMPACT_MODE_MASK
+    if mode == COMPACT_MODE_SINGLE {
+        CompactU64Decoded { value: (prefix >> 2u8).to_u64(), consumed: 1u64 }
+    } else if mode == COMPACT_MODE_TWO {
+        if avail < 2u64 {
+            fail .UnexpectedEof { offset: off, needed: 2u64, available: avail }
+        }
+        let val: u16 = std.bytes.load_u16_le(src, off) >> 2u16
+        if val <= 63u16 {
+            fail .NonCanonicalCompact { offset: off, mode: 1u8 }
+        }
+        CompactU64Decoded { value: val.to_u64(), consumed: 2u64 }
+    } else if mode == COMPACT_MODE_FOUR {
+        if avail < 4u64 {
+            fail .UnexpectedEof { offset: off, needed: 4u64, available: avail }
+        }
+        let val: u32 = std.bytes.load_u32_le(src, off) >> 2u32
+        if val <= 16_383u32 {
+            fail .NonCanonicalCompact { offset: off, mode: 2u8 }
+        }
+        CompactU64Decoded { value: val.to_u64(), consumed: 4u64 }
+    } else {
+        let byte_len: u8 = (prefix >> 2u8) + 4u8
+        if byte_len > 8u8 {
+            fail .CompactOverflow { offset: off, byte_len, target_bits: 64u8 }
+        }
+        let total: u64 = byte_len.to_u64() + 1u64
+        if avail < total {
+            fail .UnexpectedEof { offset: off, needed: total, available: avail }
+        }
+        if byte_len == 4u8 {
+            let val: u32 = std.bytes.load_u32_le(src, off + 1u64)
+            if val <= 1_073_741_823u32 {
+                fail .NonCanonicalCompact { offset: off, mode: 3u8 }
+            }
+            CompactU64Decoded { value: val.to_u64(), consumed: 5u64 }
+        } else if byte_len == 8u8 {
+            let val: u64 = std.bytes.load_u64_le(src, off + 1u64)
+            if (val >> 56u64) == 0u64 {
+                fail .NonCanonicalCompact { offset: off, mode: 3u8 }
+            }
+            CompactU64Decoded { value: val, consumed: 9u64 }
+        } else {
+            let n: u64 = byte_len.to_u64()
+            if src[off + n] == 0u8 {
+                fail .NonCanonicalCompact { offset: off, mode: 3u8 }
+            }
+            let res: u64 = std.bytes.load_u32_le(src, off + 1u64).to_u64()
+            let i: u64 = 4u64
+            while i < n {
+                res = res | (src[off + 1u64 + i].to_u64() << (i * 8u64))
+                i += 1u64
+            }
+            CompactU64Decoded { value: res, consumed: total }
+        }
+    }
+}
+
+/// Decode canonical `Compact<u64>` from the start of `src`.
+@inline(always)
+pub fn decode_compact_u64(src: [u8]) -> CompactU64Decoded fails { ScaleError } {
+    decode_compact_u64_at(src, 0u64)?
+}
+
+/// Decode canonical `Compact<u128>` starting at byte offset `off` in `src`,
+/// rejecting non-minimal encodings, leading-zero big-int MSBs, and values > 128 bits.
+@inline
+pub fn decode_compact_u128_at(src: [u8], off: u64) -> CompactU128Decoded fails { ScaleError } {
+    if off >= src.len() {
+        fail .UnexpectedEof { offset: off, needed: 1u64, available: 0u64 }
+    }
+    let avail: u64 = src.len() - off
+    let prefix: u8 = src[off]
+    let mode: u8 = prefix & COMPACT_MODE_MASK
+    if mode == COMPACT_MODE_SINGLE {
+        CompactU128Decoded {
+            value: U128 { lo: (prefix >> 2u8).to_u64(), hi: 0u64 },
+            consumed: 1u64,
+        }
+    } else if mode == COMPACT_MODE_TWO {
+        if avail < 2u64 {
+            fail .UnexpectedEof { offset: off, needed: 2u64, available: avail }
+        }
+        let val: u16 = std.bytes.load_u16_le(src, off) >> 2u16
+        if val <= 63u16 {
+            fail .NonCanonicalCompact { offset: off, mode: 1u8 }
+        }
+        CompactU128Decoded {
+            value: U128 { lo: val.to_u64(), hi: 0u64 },
+            consumed: 2u64,
+        }
+    } else if mode == COMPACT_MODE_FOUR {
+        if avail < 4u64 {
+            fail .UnexpectedEof { offset: off, needed: 4u64, available: avail }
+        }
+        let val: u32 = std.bytes.load_u32_le(src, off) >> 2u32
+        if val <= 16_383u32 {
+            fail .NonCanonicalCompact { offset: off, mode: 2u8 }
+        }
+        CompactU128Decoded {
+            value: U128 { lo: val.to_u64(), hi: 0u64 },
+            consumed: 4u64,
+        }
+    } else {
+        let byte_len: u8 = (prefix >> 2u8) + 4u8
+        if byte_len > 16u8 {
+            fail .CompactOverflow { offset: off, byte_len, target_bits: 128u8 }
+        }
+        let total: u64 = byte_len.to_u64() + 1u64
+        if avail < total {
+            fail .UnexpectedEof { offset: off, needed: total, available: avail }
+        }
+        if byte_len == 4u8 {
+            let val: u32 = std.bytes.load_u32_le(src, off + 1u64)
+            if val <= 1_073_741_823u32 {
+                fail .NonCanonicalCompact { offset: off, mode: 3u8 }
+            }
+            CompactU128Decoded {
+                value: U128 { lo: val.to_u64(), hi: 0u64 },
+                consumed: 5u64,
+            }
+        } else if byte_len == 8u8 {
+            let lo: u64 = std.bytes.load_u64_le(src, off + 1u64)
+            if (lo >> 56u64) == 0u64 {
+                fail .NonCanonicalCompact { offset: off, mode: 3u8 }
+            }
+            CompactU128Decoded {
+                value: U128 { lo, hi: 0u64 },
+                consumed: 9u64,
+            }
+        } else if byte_len < 8u8 {
+            let n: u64 = byte_len.to_u64()
+            if src[off + n] == 0u8 {
+                fail .NonCanonicalCompact { offset: off, mode: 3u8 }
+            }
+            let lo: u64 = std.bytes.load_u32_le(src, off + 1u64).to_u64()
+            let i: u64 = 4u64
+            while i < n {
+                lo = lo | (src[off + 1u64 + i].to_u64() << (i * 8u64))
+                i += 1u64
+            }
+            CompactU128Decoded {
+                value: U128 { lo, hi: 0u64 },
+                consumed: total,
+            }
+        } else if byte_len == 16u8 {
+            let lo: u64 = std.bytes.load_u64_le(src, off + 1u64)
+            let hi: u64 = std.bytes.load_u64_le(src, off + 9u64)
+            if (hi >> 56u64) == 0u64 {
+                fail .NonCanonicalCompact { offset: off, mode: 3u8 }
+            }
+            CompactU128Decoded {
+                value: U128 { lo, hi },
+                consumed: 17u64,
+            }
+        } else {
+            let n: u64 = byte_len.to_u64()
+            if src[off + n] == 0u8 {
+                fail .NonCanonicalCompact { offset: off, mode: 3u8 }
+            }
+            let lo: u64 = std.bytes.load_u64_le(src, off + 1u64)
+            let hi_n: u64 = n - 8u64
+            let hi: u64 = 0u64
+            let i: u64 = 0u64
+            while i < hi_n {
+                hi = hi | (src[off + 9u64 + i].to_u64() << (i * 8u64))
+                i += 1u64
+            }
+            CompactU128Decoded {
+                value: U128 { lo, hi },
+                consumed: total,
+            }
+        }
+    }
+}
+
+/// Decode canonical `Compact<u128>` from the start of `src`.
+@inline(always)
+pub fn decode_compact_u128(src: [u8]) -> CompactU128Decoded fails { ScaleError } {
+    decode_compact_u128_at(src, 0u64)?
+}
