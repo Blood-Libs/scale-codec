@@ -1,0 +1,26 @@
+# scale-codec (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep Polkadot/Substrate SCALE v3 binary codec: strict canonical Compact<u8..u128>, 1-byte OptionBool, zero-alloc ScaleReader/SliceScaleWriter, dynamic schema validator & 100% parity-scale-codec 3.8.0 parity
+
+- Version: v0.1.0
+- Package name: scale_codec
+- Install: `blood pkg add github:Blood-Libs/scale-codec@v0.1.0 --name scale_codec`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Data & Serialization
+- Repository: https://github.com/Blood-Libs/scale-codec
+- Docs: https://blood-libs.github.io/scale-codec/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.326 ms vs Rust 0.516 ms (1.59x Rust/Blood)
+- WASM32: Blood 0.358 ms vs Rust 1.154 ms
+- Native ELF: Blood 157.1 KiB vs Rust 314.4 KiB (-50%)
+- Peak RSS: Blood 1880 KiB vs Rust 2196 KiB (-14%)
+
+## Modules (5 source files, 4068 LOC, 27 pub fn)
+- `compact.blood` (802 LOC, 20 pub fn, 13 pub types)
+- `dynamic.blood` (693 LOC, 7 pub fn, 4 pub types)
+- `error.blood` (195 LOC, 0 pub fn, 24 pub types)
+- `reader.blood` (411 LOC, 0 pub fn, 1 pub types)
+- `writer.blood` (541 LOC, 0 pub fn, 2 pub types)
